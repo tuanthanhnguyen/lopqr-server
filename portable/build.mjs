@@ -1,0 +1,13 @@
+import { build } from "esbuild";
+import { cp, mkdir, readdir } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+const root=resolve(dirname(fileURLToPath(import.meta.url)),"..");
+const at=(p)=>resolve(root,p);
+await mkdir(at("built/web"),{recursive:true});
+await cp(at("public"),at("built/web"),{recursive:true,filter:(p)=>!p.endsWith(".zip")});
+await cp(at("portable/index.html"),at("built/web/index.html"));
+const common={absWorkingDir:root,bundle:true,logLevel:"info",legalComments:"eof",minify:true};
+await build({...common,entryPoints:["portable/entry.tsx"],outfile:"built/web/client.js",jsx:"automatic",platform:"browser",target:"es2022",define:{"process.env.NODE_ENV":'"production"'},external:["/fonts/*"]});
+await build({...common,entryPoints:["lib/serve-api.ts"],platform:"node",format:"esm",target:"node24",outfile:"built/api.mjs"});
+await build({...common,entryPoints:["portable/worker.ts"],platform:"browser",format:"esm",target:"es2022",outfile:"built/worker.js"});
