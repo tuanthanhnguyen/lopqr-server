@@ -55,7 +55,7 @@ export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwn
     const session=await current(db,req);
     if(!session)throw new RequestIssue("Đăng nhập LớpQR để mở sổ điểm danh.",401);
     if (url.pathname === "/api/cameras") {
-      return json(req.method === "GET" ? await cameraRooms(db, session.owner) :
+      return json(req.method === "GET" ? await cameraRooms(db, session.owner, received) :
         await changeCameraRoom(db, session.owner, await readBody(req, 4096), received));
     }
     if(req.method==="GET")return json(await snapshot(db,session.owner,url.searchParams.get("course"),url.searchParams.get("session")));

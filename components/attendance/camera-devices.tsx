@@ -1,12 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Camera, DoorOpen, KeyRound, Plus, QrCode } from "lucide-react";
+import { CalendarClock, Camera, DoorOpen, KeyRound, Plus, QrCode } from "lucide-react";
 import type { CameraRoom } from "../../lib/camera-device";
 import type { Snapshot } from "../../lib/attendance-types";
 import { ApiError, api, qrImage } from "../../lib/browser-tools";
-import { date, time } from "../../lib/clock";
-import { Modal } from "./ui";
+import { date, effectiveClose, time } from "../../lib/clock";
+import { LiveBadge, Modal } from "./ui";
 
 const adminPath = "/api/cameras";
 const apiPath = "/api/v1/device";
@@ -74,7 +74,7 @@ function Pairing({ room, done, close }: { room: CameraRoom; done: () => void; cl
           <label className="field"><span>JSON cài đặt</span><textarea className="camera-json" rows={4} readOnly value={payload}
             onFocus={event => event.target.select()} /></label>
         </> : <>
-          <p>{room.issuedAt === null ? "Camera sẽ dùng mã này để xác thực với phòng đã chọn." :
+          <p>{room.issuedAt === null ? "Camera sẽ dùng mã này để xác thực cố định với phòng học đã chọn." :
             "Cấp mã mới sẽ vô hiệu hóa mã hiện tại. Quét mã mới để camera kết nối lại."}</p>
           <label className="field"><span>Trường chứa cấu hình</span><input required maxLength={32} value={key}
             onChange={event => setKey(event.target.value)} /></label>
@@ -91,11 +91,10 @@ function Pairing({ room, done, close }: { room: CameraRoom; done: () => void; cl
   </Modal>;
 }
 
-export default function CameraDevices({ data, onExpired }: { data: Snapshot; onExpired: () => void }) {
+export default function CameraDevices({ data, now, onExpired, onRoomsChange }: { data: Snapshot; now: number; onExpired: () => void; onRoomsChange?: () => void }) {
   const [rooms, setRooms] = useState<CameraRoom[] | null>(null);
   const [selected, setSelected] = useState("");
   const [label, setLabel] = useState("");
-  const [sessionId, setSessionId] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -109,14 +108,11 @@ export default function CameraDevices({ data, onExpired }: { data: Snapshot; onE
       else setError((err as Error).message);
     }
   }, [onExpired]);
-  const openSessionIds = data.sessions.filter(session => session.closed === null).map(session => session.id).sort().join(",");
-  useEffect(() => { void refresh(); }, [refresh, openSessionIds]);
+  const scheduleKey = data.sessions.map(s => [s.id, s.roomId || "", s.starts, s.closesAt ?? "", s.closed ?? ""].join(":")).sort().join(",");
+  useEffect(() => { void refresh(); }, [refresh, scheduleKey]);
 
   const room = rooms?.find(item => item.id === selected) ?? rooms?.[0];
-  const active = data.sessions.find(session => session.id === room?.sessionId && session.closed === null);
-  const assigned = new Set(rooms?.map(item => item.sessionId));
-  const choices = data.sessions.filter(session => session.closed === null && !assigned.has(session.id));
-  const courseCode = (courseId: string) => data.courses.find(course => course.id === courseId)?.code || "";
+  const schedule = room?.schedule ?? [];
 
   async function change(body: object, success: string) {
     setBusy(true);
@@ -125,10 +121,10 @@ export default function CameraDevices({ data, onExpired }: { data: Snapshot; onE
     try {
       const result = await api<{ roomId: string }>(adminPath, body);
       setSelected(result.roomId);
-      setSessionId("");
       if ("label" in body) setLabel("");
       setDialog(null);
       await refresh();
+      onRoomsChange?.();
       setMessage(success);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) onExpired();
@@ -143,15 +139,16 @@ export default function CameraDevices({ data, onExpired }: { data: Snapshot; onE
 
   return <div className="camera-devices">
     <section className="panel">
-      <div className="panel-head"><h2><DoorOpen />Phòng học</h2></div>
+      <div className="panel-head"><h2><DoorOpen />Phòng học dùng chung</h2></div>
       <div className="camera-device-body">
-        <form className="camera-device-form" onSubmit={event => { event.preventDefault(); void change({ action: "create", label }, "Đã thêm phòng học."); }}>
+        <p className="camera-intro">Mỗi phòng học dùng chung cho mọi giảng viên. Ghép camera một lần theo phòng (VD: D9-103); khi lên lịch buổi học ở mục Lớp học, máy chủ sẽ tự khớp lượt quét theo phòng và khung giờ.</p>
+        <form className="camera-device-form" onSubmit={event => { event.preventDefault(); void change({ action: "create", label }, "Đã thêm phòng học dùng chung."); }}>
           <label className="field"><span>Tên phòng mới</span><input value={label} onChange={event => setLabel(event.target.value)}
-            placeholder="Ví dụ D3-302" required maxLength={80} /></label>
+            placeholder="Ví dụ D9-103" required maxLength={80} /></label>
           <button type="submit" className="btn primary" disabled={busy || rooms === null}><Plus />Thêm phòng</button>
         </form>
         {room && <label className="field"><span>Phòng đang quản lý</span><select value={room.id}
-          onChange={event => { setSelected(event.target.value); setSessionId(""); setMessage(""); setError(""); }}>
+          onChange={event => { setSelected(event.target.value); setMessage(""); setError(""); }}>
           {rooms?.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>}
         {rooms === null && !error && <p role="status">Đang tải danh sách phòng…</p>}
@@ -166,27 +163,36 @@ export default function CameraDevices({ data, onExpired }: { data: Snapshot; onE
           <button className="btn primary" disabled={busy} onClick={() => setDialog("pair")}><KeyRound />{room.issuedAt === null ? "Cấp mã truy cập" : "Thay mã truy cập"}</button>
           {room.issuedAt !== null && <button className="btn danger" disabled={busy} onClick={() => { setError(""); setDialog("revoke"); }}>Thu hồi mã</button>}
         </div>
-        <div className="camera-device-summary"><strong>Buổi điểm danh của phòng</strong>
-          <span>{active ? courseCode(active.courseId) + " · " + date(active.starts) + " " + time(active.starts) :
-            room.sessionId ? "Đang cập nhật buổi học…" : "Chưa gán buổi học"}</span></div>
-        {!room.sessionId && (choices.length ? <form className="camera-device-form" onSubmit={event => {
-          event.preventDefault();
-          void change({ action: "assign", roomId: room.id, sessionId }, "Đã gán buổi học cho camera.");
-        }}>
-          <label className="field"><span>Chọn buổi học</span><select value={sessionId} required onChange={event => setSessionId(event.target.value)}>
-            <option value="">Chọn một buổi chưa đóng</option>
-            {choices.map(session => <option key={session.id} value={session.id}>
-              {courseCode(session.courseId)} · {date(session.starts)} {time(session.starts)}
-            </option>)}
-          </select></label>
-          <button type="submit" className="btn" disabled={busy || !sessionId}>Gán buổi học</button>
-        </form> : <p>Mở buổi điểm danh ở mục Lớp học rồi quay lại để gán cho camera.</p>)}
+        <div className="room-schedule">
+          <div className="room-schedule-head">
+            <span><CalendarClock size={16} /> Lịch học sắp tới tại phòng {room.label}</span>
+            <span className="muted">{schedule.length} buổi</span>
+          </div>
+          {schedule.length ? <ul className="room-schedule-list">
+            {schedule.map(item => {
+              const endAt = effectiveClose(item);
+              return <li key={item.id} className="room-schedule-item">
+                <div className="room-schedule-main">
+                  <div className="room-schedule-title">
+                    <strong>{item.courseCode}</strong>
+                    {item.courseTitle && <span className="muted">{item.courseTitle}</span>}
+                    <span className={"pill " + (item.owned ? "owner-mine" : "owner-other")}>{item.owned ? "Lớp của bạn" : "Giảng viên khác"}</span>
+                  </div>
+                  <div className="room-schedule-meta">
+                    {date(item.starts)} · {time(item.starts)} – {endAt !== null ? time(endAt) : "Thủ công"} · Muộn từ {time(item.late)}
+                  </div>
+                </div>
+                <LiveBadge session={item} now={now} />
+              </li>;
+            })}
+          </ul> : <p className="field-hint">Chưa có buổi học nào sắp diễn ra tại phòng {room.label}. Hãy chọn phòng này khi lên lịch buổi học ở mục Lớp học.</p>}
+        </div>
         <a className="text-btn" href="/camera-api-v1.md" download>Hướng dẫn tích hợp firmware</a>
       </div>
     </section>}
     {message && <p role="status" className="state-note">{message}</p>}
     {error && <p role="alert" className="form-error">{error}</p>}
-    {dialog === "pair" && room && <Pairing room={room} done={() => void refresh()} close={() => { setDialog(null); void refresh(); }} />}
+    {dialog === "pair" && room && <Pairing room={room} done={() => { void refresh(); onRoomsChange?.(); }} close={() => { setDialog(null); void refresh(); }} />}
     {dialog === "revoke" && room && <Modal title="Thu hồi mã truy cập?" subtitle={room.label} onClose={() => { if (!busy) setDialog(null); }}>
       <div className="modal-body"><p>Camera cần quét mã mới để tiếp tục gửi điểm danh.</p>{error && <p role="alert" className="form-error">{error}</p>}</div>
       <div className="modal-footer">

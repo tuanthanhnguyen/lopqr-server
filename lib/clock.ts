@@ -5,6 +5,15 @@ export function time(n?: number | null, seconds = false) { if (n == null) return
 export function date(n: number) { return day.format(n); }
 export function formTime(n: number) { return new Date(n+7*3600000).toISOString().slice(0,16); }
 export function fromForm(s: string) { return Date.parse(s+":00+07:00"); }
-export function phase(s: {closed:number|null; starts:number}, now: number) { return s.closed !== null ? "closed" : now < s.starts ? "scheduled" : "open"; }
+export function effectiveClose(s: { closed: number | null; closesAt?: number | null }): number | null {
+  const closesAt = s.closesAt ?? null;
+  if (s.closed !== null && closesAt !== null) return Math.min(s.closed, closesAt);
+  return s.closed ?? closesAt;
+}
+export function phase(s: { closed: number | null; closesAt?: number | null; starts: number }, now: number): "open" | "scheduled" | "closed" {
+  const end = effectiveClose(s);
+  if (end !== null && now >= end) return "closed";
+  return now < s.starts ? "scheduled" : "open";
+}
 
 export function preciseTime(n: number | null) { return n==null ? "—" : time(n,true)+"."+String(n%1000).padStart(3,"0"); }

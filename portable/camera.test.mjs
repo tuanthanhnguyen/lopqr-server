@@ -45,8 +45,11 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     await success(otherTeacher("/api/account", { action: "register", username: "other.owner", password }));
     const { roomId } = await success(teacher(admin, { action: "create", label: "D3-302" }));
     const { roomId: secondRoom } = await success(teacher(admin, { action: "create", label: "D3-303" }));
-    assert.equal((await otherTeacher(admin, { action: "issue", roomId, revision: 0 })).status, 404);
+    // Shared rooms are globally unique (case-insensitive) and visible to all instructors.
     assert.equal((await teacher(admin, { action: "create", label: "D3-302" })).status, 409);
+    assert.equal((await otherTeacher(admin, { action: "create", label: "d3-302" })).status, 409);
+    assert.ok((await success(otherTeacher(admin))).rooms.some(r => r.id === roomId));
+
     const { token } = await success(teacher(admin, { action: "issue", roomId, revision: 0 }));
     assert.match(token, /^lqr_cam_[a-f0-9]{64}$/);
     assert.ok(!JSON.stringify((await teacher(admin)).body).includes(token));
@@ -55,23 +58,27 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     assert.equal((await teacher(devices + "/session")).status, 401);
     const initial = await success(esp(devices + "/session", null, token));
     assert.equal(initial.room.id, roomId);
+    assert.equal(initial.mode, "room_schedule");
     assert.equal(initial.session, null);
 
     const now = Date.now();
     const students = ["00123", "00124", "00125", "00126", "00127"].map(mssv => ({ mssv, name: "Test student " + mssv, group: "ET1" }));
-    const create = (code, starts, late) => teacher(attendance, { action: "create", code, students, hours: { starts, late } });
+    const create = (code, starts, late, extra = {}) =>
+      teacher(attendance, { action: "create", code, students, hours: { starts, late, ...extra } });
     const { sessionId, courseId } = await success(create("MI1041", now - 60000, now + 20000));
     await success(teacher(admin, { action: "assign", roomId, sessionId }));
-    assert.equal((await teacher(admin, { action: "assign", roomId: secondRoom, sessionId })).status, 409);
-    const { sessionId: next } = await success(create("MI1042", now + 120000, now + 180000));
-    assert.equal((await teacher(admin, { action: "assign", roomId, sessionId: next })).status, 409);
-    await success(teacher(admin, { action: "assign", roomId: secondRoom, sessionId: next }));
+    // Another teacher cannot assign someone else's session.
+    assert.equal((await otherTeacher(admin, { action: "assign", roomId, sessionId })).status, 404);
+    const { sessionId: next } = await success(create("MI1042", now + 120000, now + 180000, { roomId: secondRoom }));
     const { token: secondToken } = await success(teacher(admin, { action: "issue", roomId: secondRoom, revision: 0 }));
     const current = await success(esp(devices + "/session", null, token));
     assert.equal(current.session.id, sessionId);
     assert.equal(current.session.state, "open");
-    assert.equal((await success(esp(devices + "/session", null, secondToken))).session.state, "scheduled");
+    const secondCurrent = await success(esp(devices + "/session", null, secondToken));
+    assert.equal(secondCurrent.session.id, next);
+    assert.equal(secondCurrent.session.state, "scheduled");
 
+    // Legacy explicit session_id scan checks.
     const scan = { event_id: crypto.randomUUID(), session_id: sessionId, mssv: "00123", scanned_at_ms: current.session.opens_at_ms };
     const submit = (data, bearer = token) => esp(devices + "/scans", data, bearer);
     assert.equal((await submit(scan, secondToken)).body.code, "wrong_session");
@@ -85,6 +92,7 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     assert.deepEqual(both[0], both[1]);
     const receipt = both[0];
     assert.equal(receipt.outcome, "recorded");
+    assert.equal(receipt.course_code, "MI1041");
     const competing = await Promise.all(Array.from({ length: 2 }, () => success(
       submit({ ...scan, event_id: crypto.randomUUID(), mssv: "00127" })
     )));
@@ -113,14 +121,14 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     assert.deepEqual(await success(submit(scan)), receipt);
     assert.equal((await submit({ ...queued, event_id: crypto.randomUUID(), mssv: "00126", scanned_at_ms: closed })).body.code, "outside_session");
 
-    const { sessionId: following } = await success(create("MI1043", now + 120000, now + 180000));
-    await success(teacher(admin, { action: "assign", roomId, sessionId: following }));
+    const { sessionId: following } = await success(create("MI1043", now + 120000, now + 180000, { roomId }));
     assert.equal((await success(esp(devices + "/session", null, token))).session.id, following);
     assert.deepEqual(await success(submit(queued)), delayed);
     const snapshot = await success(teacher(attendance + "?course=" + courseId + "&session=" + sessionId));
     assert.equal(snapshot.members.find(member => member.mssv === "00125").status, "late");
 
-    const rotated = await success(teacher(admin, { action: "issue", roomId, revision: 1 }));
+    // Another instructor can rotate and revoke a shared room token with optimistic locking.
+    const rotated = await success(otherTeacher(admin, { action: "issue", roomId, revision: 1 }));
     assert.notEqual(rotated.token, token);
     assert.equal((await submit(scan)).status, 401);
     assert.deepEqual(await success(submit(scan, rotated.token)), receipt);
@@ -128,6 +136,123 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     await success(teacher(admin, { action: "revoke", roomId, revision: 2 }));
     assert.equal((await submit(scan, rotated.token)).status, 401);
     assert.equal((await esp(devices + "/session", null, secondToken)).status, 200);
+  } finally {
+    db.close();
+  }
+});
+
+test("room-schedule scans without session_id, overlapping check-in windows, and auto-close", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    const teacherA = client(db);
+    const teacherB = client(db);
+    const esp = client(db);
+    const password = "sample test phrase for room schedule";
+    await success(teacherA("/api/account", { action: "register", username: "sched.a", password }));
+    await success(teacherB("/api/account", { action: "register", username: "sched.b", password }));
+
+    const { roomId } = await success(teacherA(admin, { action: "create", label: "D9-103" }));
+    const { token } = await success(teacherA(admin, { action: "issue", roomId, revision: 0 }));
+    const submit = (data, bearer = token) => esp(devices + "/scans", data, bearer);
+
+    const now = Date.now();
+    // Future class only -> scanning now must return 409 no_active_session.
+    const future = await success(teacherA(attendance, {
+      action: "create",
+      code: "FUTURE1",
+      students: [{ mssv: "S0001", name: "Student One", group: "ET1" }],
+      hours: { starts: now + 3600000, late: now + 4500000, closesAt: now + 7200000, roomId },
+    }));
+    const futurePoll = await success(esp(devices + "/session", null, token));
+    assert.equal(futurePoll.mode, "room_schedule");
+    assert.equal(futurePoll.session.id, future.sessionId);
+    assert.equal(futurePoll.session.state, "scheduled");
+    assert.equal(futurePoll.session.closes_at_ms, now + 7200000);
+
+    const noClass = await submit({ event_id: crypto.randomUUID(), mssv: "S0001", scanned_at_ms: now });
+    assert.equal(noClass.status, 409);
+    assert.equal(noClass.body.code, "no_active_session");
+
+    // Schedule two overlapping classes in D9-103 by two different instructors.
+    const classA = await success(teacherA(attendance, {
+      action: "create",
+      code: "MI2010",
+      title: "Giải tích",
+      students: [
+        { mssv: "A0001", name: "Student A", group: "ET1" },
+        { mssv: "SHARED1", name: "Shared Student", group: "ET1" },
+      ],
+      hours: { starts: now - 600000, late: now - 300000, closesAt: now + 600000, roomId },
+    }));
+    const classB = await success(teacherB(attendance, {
+      action: "create",
+      code: "IT3020",
+      title: "Toán rời rạc",
+      students: [
+        { mssv: "B0001", name: "Student B", group: "IT1" },
+        { mssv: "SHARED1", name: "Shared Student", group: "IT1" },
+      ],
+      hours: { starts: now - 60000, late: now + 600000, closesAt: now + 3600000, roomId },
+    }));
+
+    // Unenrolled student -> 422 student_not_enrolled.
+    const unknown = await submit({ event_id: crypto.randomUUID(), mssv: "99999", scanned_at_ms: now });
+    assert.equal(unknown.status, 422);
+    assert.equal(unknown.body.code, "student_not_enrolled");
+
+    // Student A scans during overlap -> routes to Class A (late at `now`).
+    const evA = crypto.randomUUID();
+    const recA = await success(submit({ event_id: evA, mssv: "A0001", scanned_at_ms: now }));
+    assert.equal(recA.outcome, "recorded");
+    assert.equal(recA.status, "late");
+    assert.equal(recA.session_id, classA.sessionId);
+    assert.equal(recA.course_code, "MI2010");
+
+    // Student B scans during overlap -> routes to Class B (ontime at `now`).
+    const evB = crypto.randomUUID();
+    const recB = await success(submit({ event_id: evB, mssv: "B0001", scanned_at_ms: now }));
+    assert.equal(recB.outcome, "recorded");
+    assert.equal(recB.status, "ontime");
+    assert.equal(recB.session_id, classB.sessionId);
+    assert.equal(recB.course_code, "IT3020");
+
+    // Idempotent replay without session_id and conflict check.
+    assert.deepEqual(await success(submit({ event_id: evB, mssv: "B0001", scanned_at_ms: now })), recB);
+    assert.equal((await submit({ event_id: evB, mssv: "A0001", scanned_at_ms: now })).body.code, "event_conflict");
+
+    // Student enrolled in both classes: early scan records Class A (ontime), second scan during overlap records Class B (ontime), third returns already_recorded.
+    const sharedA = await success(submit({ event_id: crypto.randomUUID(), mssv: "SHARED1", scanned_at_ms: now - 400000 }));
+    assert.equal(sharedA.session_id, classA.sessionId);
+    assert.equal(sharedA.course_code, "MI2010");
+    assert.equal(sharedA.status, "ontime");
+    assert.equal(sharedA.outcome, "recorded");
+
+    const sharedB = await success(submit({ event_id: crypto.randomUUID(), mssv: "SHARED1", scanned_at_ms: now }));
+    assert.equal(sharedB.session_id, classB.sessionId);
+    assert.equal(sharedB.course_code, "IT3020");
+    assert.equal(sharedB.status, "ontime");
+    assert.equal(sharedB.outcome, "recorded");
+
+    const sharedRepeat = await success(submit({ event_id: crypto.randomUUID(), mssv: "SHARED1", scanned_at_ms: now }));
+    assert.equal(sharedRepeat.session_id, classB.sessionId);
+    assert.equal(sharedRepeat.outcome, "already_recorded");
+
+    // Auto-closed session: scan at `now` fails with no_active_session, while delayed offline scan within [starts, closesAt) succeeds.
+    const { roomId: closedRoomId } = await success(teacherA(admin, { action: "create", label: "D9-104" }));
+    const { token: closedToken } = await success(teacherA(admin, { action: "issue", roomId: closedRoomId, revision: 0 }));
+    const pastClass = await success(teacherA(attendance, {
+      action: "create",
+      code: "ET4040",
+      students: [{ mssv: "C0001", name: "Student C", group: "ET2" }],
+      hours: { starts: now - 120000, late: now - 60000, closesAt: now - 10000, roomId: closedRoomId },
+    }));
+    assert.equal((await success(esp(devices + "/session", null, closedToken))).session, null);
+    assert.equal((await submit({ event_id: crypto.randomUUID(), mssv: "C0001", scanned_at_ms: now }, closedToken)).body.code, "no_active_session");
+    const offlineOk = await success(submit({ event_id: crypto.randomUUID(), mssv: "C0001", scanned_at_ms: now - 30000 }, closedToken));
+    assert.equal(offlineOk.session_id, pastClass.sessionId);
+    assert.equal(offlineOk.course_code, "ET4040");
+    assert.equal(offlineOk.outcome, "recorded");
+    assert.equal(offlineOk.status, "late");
   } finally {
     db.close();
   }

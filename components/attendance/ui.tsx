@@ -2,7 +2,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { X, Check, Clock3, Minus, CirclePause, CalendarClock } from "lucide-react";
 import { phase } from "../../lib/clock";
-import type { Session, Member } from "../../lib/attendance-types";
+import type { Member } from "../../lib/attendance-types";
 
 export function Modal({title,subtitle,children,onClose,wide=false}:{title:string;subtitle?:string;children:ReactNode;onClose:()=>void;wide?:boolean}) {
   const ref=useRef<HTMLDialogElement>(null);
@@ -10,7 +10,7 @@ export function Modal({title,subtitle,children,onClose,wide=false}:{title:string
   return <dialog ref={ref} className={"modal"+(wide?" wide":"")} aria-label={title} onCancel={e=>{e.preventDefault();onClose();}} onClick={e=>{if(e.target===e.currentTarget){const r=e.currentTarget.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)onClose();}}}>
     <div className="modal-head"><div><h2>{title}</h2>{subtitle&&<p>{subtitle}</p>}</div><button className="icon-btn" aria-label="Đóng hộp thoại" onClick={onClose}><X size={20}/></button></div>{children}</dialog>;
 }
-export function LiveBadge({session,now}:{session:Session;now:number}) {
+export function LiveBadge({session,now}:{session:{starts:number;closed:number|null;closesAt?:number|null};now:number}) {
   const p=phase(session,now);
   return <span className={"pill phase-"+p}>{p==="open"?<i className="status-dot"/>:p==="scheduled"?<CalendarClock size={13}/>:<CirclePause size={13}/>}
     {p==="open"?"Đang mở":p==="scheduled"?"Chờ mở":"Đã đóng"}</span>;

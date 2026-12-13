@@ -5,23 +5,45 @@ export const deviceBasePath = "/api/v1/device";
 const maxDelayMs = 24 * 60 * 60 * 1000;
 const futureToleranceMs = 2000;
 
+export type RoomScheduleItem = {
+  id: string;
+  courseCode: string;
+  courseTitle: string;
+  starts: number;
+  late: number;
+  closesAt: number | null;
+  closed: number | null;
+  owned: boolean;
+};
+
 export type CameraRoom = {
   id: string;
   label: string;
   issuedAt: number | null;
   revision: number;
   sessionId: string | null;
+  schedule: RoomScheduleItem[];
 };
-type DeviceSession = {
+
+type RoomSessionRow = {
   id: string;
   course_code: string;
   opens_at_ms: number;
   late_at_ms: number;
-  closed_at_ms: number | null;
-  assigned_at_ms: number;
+  closes_at_ms: number | null;
 };
-type Scan = { event_id: string; session_id: string; mssv: string; scanned_at_ms: number };
-type Receipt = Scan & {
+
+type CandidateSession = RoomSessionRow & {
+  closed_at_ms: number | null;
+};
+
+type ScanInput = { event_id: string; session_id: string | null; mssv: string; scanned_at_ms: number };
+type Receipt = {
+  event_id: string;
+  session_id: string;
+  course_code: string | null;
+  mssv: string;
+  scanned_at_ms: number;
   outcome: "recorded" | "already_recorded";
   status: "ontime" | "late";
   attendance_scanned_at_ms: number;
@@ -39,13 +61,55 @@ export function deviceIssue(code: string, status: number, message: string) {
   return new RequestIssue(message, status, { code });
 }
 
-export async function cameraRooms(db: D1Database, owner: string) {
-  const { results } = await db.prepare(
-    'SELECT r.id,r.label,r.token_issued AS "issuedAt",r.revision,' +
-    '(SELECT s.id FROM camera_room_sessions a JOIN sessions s ON s.id=a.session_id WHERE a.room_id=r.id AND s.closed IS NULL) AS "sessionId" ' +
-    "FROM camera_rooms r WHERE r.owner=? ORDER BY LOWER(r.label),r.id"
-  ).bind(owner).all<CameraRoom>();
-  return { rooms: results };
+export async function cameraRooms(db: D1Database, owner: string, now = Date.now()) {
+  const roomRows = (await db.prepare(
+    'SELECT r.id,r.label,r.token_issued AS "issuedAt",r.revision FROM camera_rooms r ORDER BY LOWER(r.label),r.id'
+  ).all<{ id: string; label: string; issuedAt: number | null; revision: number }>()).results;
+
+  const scheduleRows = (await db.prepare(
+    'SELECT s.id,s.room_id AS "roomId",c.code AS "courseCode",c.title AS "courseTitle",' +
+    's.starts,s.late,s.closes_at AS "closesAt",s.closed,c.owner AS "owner" ' +
+    "FROM sessions s JOIN courses c ON c.id=s.course_id " +
+    "WHERE s.room_id IS NOT NULL AND s.closed IS NULL AND (s.closes_at IS NULL OR s.closes_at>?) " +
+    "ORDER BY s.starts ASC,s.id ASC"
+  ).bind(now).all<{
+    id: string;
+    roomId: string;
+    courseCode: string;
+    courseTitle: string;
+    starts: number;
+    late: number;
+    closesAt: number | null;
+    closed: number | null;
+    owner: string;
+  }>()).results;
+
+  const byRoom = new Map<string, RoomScheduleItem[]>();
+  for (const row of scheduleRows) {
+    const list = byRoom.get(row.roomId) ?? [];
+    list.push({
+      id: row.id,
+      courseCode: row.courseCode,
+      courseTitle: row.courseTitle,
+      starts: row.starts,
+      late: row.late,
+      closesAt: row.closesAt,
+      closed: row.closed,
+      owned: row.owner === owner,
+    });
+    byRoom.set(row.roomId, list);
+  }
+
+  const rooms: CameraRoom[] = roomRows.map(r => {
+    const schedule = byRoom.get(r.id) ?? [];
+    const current = schedule.find(s => s.starts <= now) ?? schedule[0] ?? null;
+    return {
+      ...r,
+      sessionId: current?.id ?? null,
+      schedule,
+    };
+  });
+  return { rooms };
 }
 
 export async function changeCameraRoom(db: D1Database, owner: string, body: Input, now: number) {
@@ -53,30 +117,29 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
     const label = typeof body.label === "string" ? body.label.trim() : "";
     if (!label || label.length > 80) throw new RequestIssue("Nhập tên phòng dài từ 1–80 ký tự.");
     const id = crypto.randomUUID();
-    const result = await db.prepare("INSERT INTO camera_rooms(id,owner,label) VALUES(?,?,?) ON CONFLICT(owner,label) DO NOTHING")
+    const result = await db.prepare("INSERT INTO camera_rooms(id,owner,label) VALUES(?,?,?) ON CONFLICT DO NOTHING")
       .bind(id, owner, label).run();
     if (!result.meta.changes) throw new RequestIssue("Tên phòng này đã có.", 409);
     return { roomId: id };
   }
 
   const id = typeof body.roomId === "string" ? body.roomId : "";
-  if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=? AND owner=?").bind(id, owner).first()) {
+  if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=?").bind(id).first()) {
     throw new RequestIssue("Không tìm thấy phòng học.", 404);
   }
 
   if (body.action === "assign") {
     const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
-    // A closed assignment stays available for validating scans queued while that session was open.
-    const result = await db.prepare(
-      "INSERT INTO camera_room_sessions(session_id,room_id,assigned_at) " +
-      "SELECT s.id,r.id,? FROM sessions s JOIN courses c ON c.id=s.course_id " +
-      "JOIN camera_rooms r ON r.owner=c.owner WHERE s.id=? AND r.id=? AND r.owner=? AND s.closed IS NULL " +
-      "AND NOT EXISTS (SELECT 1 FROM camera_room_sessions a JOIN sessions other ON other.id=a.session_id " +
-      "WHERE a.room_id=r.id AND other.closed IS NULL) ON CONFLICT(session_id) DO NOTHING"
-    ).bind(now, sessionId, id, owner).run();
-    if (!result.meta.changes) {
-      throw new RequestIssue("Buổi học đã đóng, đã có phòng hoặc phòng đang được dùng cho buổi khác.", 409);
-    }
+    const session = await db.prepare(
+      "SELECT s.id,s.closed FROM sessions s JOIN courses c ON c.id=s.course_id WHERE s.id=? AND c.owner=?"
+    ).bind(sessionId, owner).first<{ id: string; closed: number | null }>();
+    if (!session) throw new RequestIssue("Không tìm thấy buổi điểm danh.", 404);
+    if (session.closed !== null) throw new RequestIssue("Buổi học đã đóng.", 409);
+    const [, updated] = await db.batch([
+      db.prepare("DELETE FROM camera_room_sessions WHERE session_id=?").bind(sessionId),
+      db.prepare("UPDATE sessions SET room_id=? WHERE id=? AND closed IS NULL").bind(id, sessionId),
+    ]);
+    if (!updated.meta.changes) throw new RequestIssue("Buổi học đã đóng.", 409);
     return { roomId: id, sessionId };
   }
 
@@ -89,8 +152,8 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
     : null;
   const hash = token ? await tokenHash(token) : null;
   const result = await db.prepare(
-    "UPDATE camera_rooms SET token_hash=?,token_issued=?,revision=revision+1 WHERE id=? AND owner=? AND revision=?"
-  ).bind(hash, token ? now : null, id, owner, body.revision).run();
+    "UPDATE camera_rooms SET token_hash=?,token_issued=?,revision=revision+1 WHERE id=? AND revision=?"
+  ).bind(hash, token ? now : null, id, body.revision).run();
   if (!result.meta.changes) throw new RequestIssue("Mã truy cập đã thay đổi. Hãy tải lại danh sách phòng.", 409);
   return token ? { roomId: id, token } : { roomId: id };
 }
@@ -110,72 +173,181 @@ export async function deviceAccess(db: D1Database, req: Request): Promise<Access
 
 export async function deviceSession(db: D1Database, access: Access, now: number) {
   const room = await db.prepare(
-    "SELECT r.id,r.label,s.id AS session_id,c.code AS course_code,s.starts AS opens_at_ms," +
-    "s.late AS late_at_ms,a.assigned_at AS assigned_at_ms FROM camera_rooms r " +
-    "LEFT JOIN (camera_room_sessions a JOIN sessions s ON s.id=a.session_id AND s.closed IS NULL " +
-    "JOIN courses c ON c.id=s.course_id) ON a.room_id=r.id WHERE r.id=? AND r.token_hash=?"
-  ).bind(access.id, access.hash).first<Omit<DeviceSession, "id" | "closed_at_ms"> & { id: string; label: string; session_id: string | null }>();
+    "SELECT id,label FROM camera_rooms WHERE id=? AND token_hash=?"
+  ).bind(access.id, access.hash).first<{ id: string; label: string }>();
   if (!room) throw invalidToken();
+
+  let active = await db.prepare(
+    "SELECT s.id,c.code AS course_code,s.starts AS opens_at_ms,s.late AS late_at_ms,s.closes_at AS closes_at_ms " +
+    "FROM sessions s JOIN courses c ON c.id=s.course_id " +
+    "WHERE s.room_id=? AND s.closed IS NULL AND (s.closes_at IS NULL OR s.closes_at>?) AND s.starts<=? " +
+    "ORDER BY s.starts DESC,s.id ASC LIMIT 1"
+  ).bind(room.id, now, now).first<RoomSessionRow>();
+
+  let state: "open" | "scheduled" = "open";
+  if (!active) {
+    active = await db.prepare(
+      "SELECT s.id,c.code AS course_code,s.starts AS opens_at_ms,s.late AS late_at_ms,s.closes_at AS closes_at_ms " +
+      "FROM sessions s JOIN courses c ON c.id=s.course_id " +
+      "WHERE s.room_id=? AND s.closed IS NULL AND (s.closes_at IS NULL OR s.closes_at>?) AND s.starts>? " +
+      "ORDER BY s.starts ASC,s.id ASC LIMIT 1"
+    ).bind(room.id, now, now).first<RoomSessionRow>();
+    state = "scheduled";
+  }
+
   return {
     room: { id: room.id, label: room.label },
     server_time_ms: now,
     max_delay_ms: maxDelayMs,
-    session: room.session_id === null ? null : {
-      id: room.session_id,
-      course_code: room.course_code,
-      opens_at_ms: Math.max(room.opens_at_ms, room.assigned_at_ms),
-      late_at_ms: room.late_at_ms,
-      state: now < Math.max(room.opens_at_ms, room.assigned_at_ms) ? "scheduled" : "open",
+    mode: "room_schedule",
+    session: active === null ? null : {
+      id: active.id,
+      course_code: active.course_code,
+      opens_at_ms: active.opens_at_ms,
+      late_at_ms: active.late_at_ms,
+      ...(active.closes_at_ms !== null ? { closes_at_ms: active.closes_at_ms } : {}),
+      state,
     },
   };
 }
 
-function parseScan(body: Input): Scan {
+function parseScan(body: Input): ScanInput {
   const { event_id, session_id, mssv, scanned_at_ms } = body;
   const student = typeof mssv === "string" ? cleanMssv(mssv) : "";
-  if (typeof event_id !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(event_id) ||
-    typeof session_id !== "string" || !session_id || session_id.length > 128 ||
-    !validMssv(student) || typeof scanned_at_ms !== "number" || !Number.isSafeInteger(scanned_at_ms) || scanned_at_ms <= 0) {
-    throw deviceIssue("invalid_scan", 400, "Provide a UUIDv4 event_id, session_id, MSSV string and Unix timestamp in milliseconds.");
+  const hasSession = session_id !== undefined && session_id !== null && session_id !== "";
+  if (
+    typeof event_id !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(event_id) ||
+    (hasSession && (typeof session_id !== "string" || session_id.length > 128)) ||
+    !validMssv(student) ||
+    typeof scanned_at_ms !== "number" || !Number.isSafeInteger(scanned_at_ms) || scanned_at_ms <= 0
+  ) {
+    throw deviceIssue("invalid_scan", 400, "Provide a UUIDv4 event_id, MSSV string, Unix timestamp in milliseconds, and optional session_id.");
   }
-  return { event_id: event_id.toLowerCase(), session_id, mssv: student, scanned_at_ms };
+  return {
+    event_id: event_id.toLowerCase(),
+    session_id: hasSession ? (session_id as string) : null,
+    mssv: student,
+    scanned_at_ms,
+  };
 }
 
-function matchingReceipt(scan: Scan, receipt: Receipt) {
-  if (scan.session_id !== receipt.session_id || scan.mssv !== receipt.mssv || scan.scanned_at_ms !== receipt.scanned_at_ms) {
+function matchingReceipt(scan: ScanInput, receipt: Receipt) {
+  if (
+    (scan.session_id !== null && scan.session_id !== receipt.session_id) ||
+    scan.mssv !== receipt.mssv ||
+    scan.scanned_at_ms !== receipt.scanned_at_ms
+  ) {
     throw deviceIssue("event_conflict", 409, "This event_id is already associated with a different scan.");
   }
   return receipt;
 }
 
-const receiptFields = "event_id,session_id,mssv,scanned_at_ms,outcome,status,attendance_scanned_at_ms,received_at_ms";
+const receiptInsertFields = "event_id,session_id,mssv,scanned_at_ms,outcome,status,attendance_scanned_at_ms,received_at_ms";
+const receiptSelectFields =
+  "e.event_id,e.session_id,c.code AS course_code,e.mssv,e.scanned_at_ms,e.outcome,e.status,e.attendance_scanned_at_ms,e.received_at_ms";
 
 export async function deviceScan(db: D1Database, access: Access, body: Input, received: number) {
   const scan = parseScan(body);
   const { event_id, session_id, mssv, scanned_at_ms } = scan;
   const findReceipt = () => db.prepare(
-    "SELECT " + receiptFields + " FROM camera_scan_events WHERE room_id=? AND event_id=? " +
+    "SELECT " + receiptSelectFields + " FROM camera_scan_events e " +
+    "LEFT JOIN sessions s ON s.id=e.session_id LEFT JOIN courses c ON c.id=s.course_id " +
+    "WHERE e.room_id=? AND e.event_id=? " +
     "AND EXISTS (SELECT 1 FROM camera_rooms WHERE id=? AND token_hash=?)"
   ).bind(access.id, event_id, access.id, access.hash).first<Receipt>();
+
   const previous = await findReceipt();
   if (previous) return matchingReceipt(scan, previous);
   if (scanned_at_ms > received + futureToleranceMs) throw deviceIssue("clock_ahead", 422, "Synchronize the device clock.");
   if (scanned_at_ms < received - maxDelayMs) throw deviceIssue("scan_expired", 422, "The scan is older than 24 hours.");
   const time = Math.min(scanned_at_ms, received);
 
+  if (session_id === null) {
+    const candidates = (await db.prepare(
+      "SELECT s.id,c.code AS course_code,s.starts AS opens_at_ms,s.late AS late_at_ms," +
+      "s.closes_at AS closes_at_ms,s.closed AS closed_at_ms " +
+      "FROM sessions s JOIN courses c ON c.id=s.course_id " +
+      "WHERE s.room_id=? AND s.starts<=? AND (s.closes_at IS NULL OR ?<s.closes_at) AND (s.closed IS NULL OR ?<s.closed) " +
+      "ORDER BY s.starts DESC,s.id ASC"
+    ).bind(access.id, time, time, time).all<CandidateSession>()).results;
+
+    if (!candidates.length) {
+      if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=? AND token_hash=?").bind(access.id, access.hash).first()) {
+        throw invalidToken();
+      }
+      throw deviceIssue("no_active_session", 409, "No scheduled class is open in this room at that time.");
+    }
+
+    const placeholders = candidates.map(() => "?").join(",");
+    const enrollments = (await db.prepare(
+      "SELECT session_id,scanned FROM session_students WHERE mssv=? AND session_id IN (" + placeholders + ")"
+    ).bind(mssv, ...candidates.map(c => c.id)).all<{ session_id: string; scanned: number | null }>()).results;
+
+    if (!enrollments.length) {
+      throw deviceIssue("student_not_enrolled", 422, "The MSSV is not enrolled in any class open in this room.");
+    }
+
+    const enrolledMap = new Map(enrollments.map(e => [e.session_id, e.scanned]));
+    const matched = candidates.filter(c => enrolledMap.has(c.id));
+    const target = matched.find(c => enrolledMap.get(c.id) === null) ?? matched[0];
+
+    const roomWindow =
+      "FROM sessions s JOIN camera_rooms r ON r.id=s.room_id " +
+      "WHERE r.id=? AND r.token_hash=? AND s.id=? AND s.starts<=? " +
+      "AND (s.closes_at IS NULL OR s.closes_at>?) AND (s.closed IS NULL OR s.closed>?)";
+    const windowParams = [access.id, access.hash, target.id, time, time, time];
+    const [, insert] = await db.batch([
+      db.prepare(
+        "UPDATE session_students SET scanned=?,received=?,status=?,device_event_id=? " +
+        "WHERE session_id=? AND mssv=? AND scanned IS NULL AND EXISTS (SELECT 1 " + roomWindow + ") " +
+        "AND NOT EXISTS (SELECT 1 FROM camera_scan_events WHERE room_id=? AND event_id=?)"
+      ).bind(time, received, time >= target.late_at_ms ? "late" : "ontime", event_id, target.id, mssv, ...windowParams, access.id, event_id),
+      db.prepare(
+        "INSERT INTO camera_scan_events(room_id," + receiptInsertFields + ") " +
+        "SELECT ?,?,m.session_id,m.mssv,?,CASE WHEN m.device_event_id=? THEN 'recorded' ELSE 'already_recorded' END,m.status,m.scanned,m.received " +
+        "FROM session_students m WHERE m.session_id=? AND m.mssv=? AND m.scanned IS NOT NULL AND EXISTS (SELECT 1 " +
+        roomWindow + ") ON CONFLICT(room_id,event_id) DO NOTHING"
+      ).bind(access.id, event_id, scanned_at_ms, event_id, target.id, mssv, ...windowParams),
+    ]);
+
+    const receipt = await findReceipt();
+    if (receipt) return matchingReceipt(scan, receipt);
+    if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=? AND token_hash=?").bind(access.id, access.hash).first()) throw invalidToken();
+    if (insert.meta.changes) throw new Error("Device receipt missing after insertion");
+    throw deviceIssue("no_active_session", 409, "No scheduled class is open in this room at that time.");
+  }
+
+  // Legacy mode when an explicit session_id is supplied by older firmware.
   const session = await db.prepare(
-    "SELECT s.id,s.starts AS opens_at_ms,s.late AS late_at_ms,s.closed AS closed_at_ms,a.assigned_at AS assigned_at_ms " +
-    "FROM camera_room_sessions a JOIN sessions s ON s.id=a.session_id WHERE a.room_id=? AND a.session_id=?"
-  ).bind(access.id, session_id).first<Omit<DeviceSession, "course_code">>();
+    "SELECT s.id,s.starts AS opens_at_ms,s.late AS late_at_ms,s.closes_at AS closes_at_ms,s.closed AS closed_at_ms,a.assigned_at AS assigned_at_ms " +
+    "FROM sessions s LEFT JOIN camera_room_sessions a ON a.session_id=s.id AND a.room_id=? " +
+    "WHERE s.id=? AND (s.room_id=? OR a.room_id=?)"
+  ).bind(access.id, session_id, access.id, access.id).first<{
+    id: string;
+    opens_at_ms: number;
+    late_at_ms: number;
+    closes_at_ms: number | null;
+    closed_at_ms: number | null;
+    assigned_at_ms: number | null;
+  }>();
   if (!session) throw deviceIssue("wrong_session", 404, "This session is not assigned to the classroom.");
-  if (time < Math.max(session.opens_at_ms, session.assigned_at_ms) || (session.closed_at_ms !== null && time >= session.closed_at_ms)) {
+  const opensAt = session.assigned_at_ms !== null
+    ? Math.max(session.opens_at_ms, session.assigned_at_ms)
+    : session.opens_at_ms;
+  if (
+    time < opensAt ||
+    (session.closes_at_ms !== null && time >= session.closes_at_ms) ||
+    (session.closed_at_ms !== null && time >= session.closed_at_ms)
+  ) {
     throw deviceIssue("outside_session", 409, "The scan timestamp is outside the classroom session.");
   }
 
   const roomWindow =
-    "FROM camera_room_sessions a JOIN sessions s ON s.id=a.session_id JOIN camera_rooms r ON r.id=a.room_id " +
-    "WHERE r.id=? AND r.token_hash=? AND s.id=? AND s.starts<=? AND a.assigned_at<=? AND (s.closed IS NULL OR s.closed>?)";
-  const windowParams = [access.id, access.hash, session_id, time, time, time];
+    "FROM sessions s JOIN camera_rooms r ON r.id=? LEFT JOIN camera_room_sessions a ON a.session_id=s.id AND a.room_id=r.id " +
+    "WHERE r.token_hash=? AND s.id=? AND (s.room_id=r.id OR a.room_id=r.id) " +
+    "AND s.starts<=? AND (a.assigned_at IS NULL OR a.assigned_at<=?) " +
+    "AND (s.closes_at IS NULL OR s.closes_at>?) AND (s.closed IS NULL OR s.closed>?)";
+  const windowParams = [access.id, access.hash, session_id, time, time, time, time];
   // The roster update and receipt are transactional. A competing webcam scan or device event can only win once.
   const [, insert] = await db.batch([
     db.prepare(
@@ -184,7 +356,7 @@ export async function deviceScan(db: D1Database, access: Access, body: Input, re
       "AND NOT EXISTS (SELECT 1 FROM camera_scan_events WHERE room_id=? AND event_id=?)"
     ).bind(time, received, time >= session.late_at_ms ? "late" : "ontime", event_id, session_id, mssv, ...windowParams, access.id, event_id),
     db.prepare(
-      "INSERT INTO camera_scan_events(room_id," + receiptFields + ") " +
+      "INSERT INTO camera_scan_events(room_id," + receiptInsertFields + ") " +
       "SELECT ?,?,m.session_id,m.mssv,?,CASE WHEN m.device_event_id=? THEN 'recorded' ELSE 'already_recorded' END,m.status,m.scanned,m.received " +
       "FROM session_students m WHERE m.session_id=? AND m.mssv=? AND m.scanned IS NOT NULL AND EXISTS (SELECT 1 " +
       roomWindow + ") ON CONFLICT(room_id,event_id) DO NOTHING"

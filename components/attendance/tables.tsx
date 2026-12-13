@@ -1,16 +1,16 @@
 "use client";
 import { useEffect,useMemo,useState } from "react";
-import { CalendarDays, ChevronLeft, ChevronRight, Check, Download, FileClock, FileSpreadsheet, FolderOpen, ListFilter, ListChecks, Plus, Search, Upload, UsersRound } from "lucide-react";
+import { CalendarDays, ChevronLeft, ChevronRight, Check, Download, FileClock, FileSpreadsheet, FolderOpen, ListFilter, ListChecks, Pencil, Plus, Search, Trash2, Upload, UsersRound } from "lucide-react";
 import { AttBadge,Avatar,LiveBadge } from "./ui";
 import { folded } from "../../lib/roster";
-import { date,time,preciseTime } from "../../lib/clock";
+import { date,effectiveClose,phase,time,preciseTime } from "../../lib/clock";
 import type { Course,Member,Session,Snapshot } from "../../lib/attendance-types";
 import { exportSession } from "../../lib/browser-tools";
 
-export function AttendanceTable({members,session,course,onImport}:{members:Member[];session?:Session;course:Course;onImport:()=>void}) {
+export function AttendanceTable({members,session,course,now,onImport}:{members:Member[];session?:Session;course:Course;now:number;onImport:()=>void}) {
   const [query,setQuery]=useState(""),[filter,setFilter]=useState("all"),[page,setPage]=useState(0);
   useEffect(()=>{setPage(0);setQuery("");setFilter("all");},[session?.id,course.id]);
-  const closed=session?.closed!=null;
+  const closed=!!session&&phase(session,now)==="closed";
   const filtered=useMemo(()=>{const q=folded(query);
     return members.filter(m=>(filter==="all" || (m.status||"pending")===filter) && folded([m.name,m.mssv,m.group].join(" ")).includes(q));},[members,query,filter]);
   const lastPage=Math.max(0,Math.ceil(filtered.length/8)-1),current=Math.min(page,lastPage);
@@ -23,14 +23,22 @@ export function AttendanceTable({members,session,course,onImport}:{members:Membe
 export function ClassesView({data,course,onSelect,onImport,onLive,onOpen,now}:{data:Snapshot;course:Course;onSelect:(id:string)=>void;onImport:()=>void;onLive:(id:string)=>void;onOpen:()=>void;now:number}) {
   const [q,setQ]=useState("");useEffect(()=>setQ(""),[course.id]);
   const visible=data.students.filter(s=>folded(s.mssv+" "+s.name+" "+s.group).includes(folded(q)));
-  return <><div className="course-tiles">{data.courses.map(c=>{const active=data.sessions.find(s=>s.courseId===c.id&&s.closed===null);
-  return <button className={"course-tile "+(c.id===course.id?"selected":"")} key={c.id} onClick={()=>onSelect(c.id)}><div className="tile-icon"><FolderOpen size={21}/></div><div className="tile-info"><strong>{c.code}</strong><span>{c.title||"Lớp học"}{c.sample?" · Mẫu":""}</span></div>{c.id===course.id&&<Check size={16} className="tile-check"/>}<div className="tile-foot"><span><UsersRound size={14}/>{c.size} sinh viên</span>{active&&<LiveBadge session={active} now={now}/>}</div></button>;})}</div>
-  <section className="panel table-panel"><div className="panel-head table-head"><div className="section-title"><span className="tiny-icon"><FileSpreadsheet/></span><h2>Danh sách lớp {course.code}</h2></div><button className="btn compact" onClick={onImport}><Upload/>Nhập danh sách</button></div><div className="table-toolbar"><label className="searchbox"><Search size={17}/><input aria-label="Tìm trong danh sách lớp" value={q} onChange={e=>setQ(e.target.value)} placeholder="Tìm tên, MSSV hoặc lớp…"/></label>{data.sessions.some(s=>s.courseId===course.id&&s.closed===null)?<button className="text-btn" onClick={()=>onLive(course.id)}><ListChecks size={16}/>Điểm danh</button>:<button className="text-btn" onClick={onOpen}><Plus size={16}/>Mở buổi mới</button>}</div>
+  const courseHasActive=data.sessions.some(s=>s.courseId===course.id&&phase(s,now)!=="closed");
+  return <><div className="course-tiles">{data.courses.map(c=>{
+    const upcoming=data.sessions.filter(s=>s.courseId===c.id&&phase(s,now)!=="closed");
+    const active=upcoming.find(s=>phase(s,now)==="open")||upcoming[0];
+    return <button className={"course-tile "+(c.id===course.id?"selected":"")} key={c.id} onClick={()=>onSelect(c.id)}><div className="tile-icon"><FolderOpen size={21}/></div><div className="tile-info"><strong>{c.code}</strong><span>{c.title||"Lớp học"}{c.sample?" · Mẫu":""}</span></div>{c.id===course.id&&<Check size={16} className="tile-check"/>}<div className="tile-foot"><span><UsersRound size={14}/>{c.size} SV{upcoming.length>0?" · "+upcoming.length+" buổi":""}</span>{active&&<LiveBadge session={active} now={now}/>}</div></button>;
+  })}</div>
+  <section className="panel table-panel"><div className="panel-head table-head"><div className="section-title"><span className="tiny-icon"><FileSpreadsheet/></span><h2>Danh sách lớp {course.code}</h2></div><button className="btn compact" onClick={onImport}><Upload/>Nhập danh sách</button></div><div className="table-toolbar"><label className="searchbox"><Search size={17}/><input aria-label="Tìm trong danh sách lớp" value={q} onChange={e=>setQ(e.target.value)} placeholder="Tìm tên, MSSV hoặc lớp…"/></label><div className="toolbar-actions">{courseHasActive&&<button className="text-btn" onClick={()=>onLive(course.id)}><ListChecks size={16}/>Điểm danh</button>}<button className="btn compact light-purple" onClick={onOpen}><Plus size={15}/>Lên lịch buổi học</button></div></div>
   <div className="table-scroll"><table className="roster-table"><thead><tr><th>Họ và tên</th><th>Mã số sinh viên</th><th>Lớp sinh viên</th></tr></thead><tbody>{visible.map(s=><tr key={s.mssv}><td><div className="student-cell"><Avatar name={s.name} code={s.mssv}/>{s.name}</div></td><td className="number-cell">{s.mssv}</td><td>{s.group}</td></tr>)}</tbody></table></div>{!visible.length&&<div className="empty"><UsersRound/><strong>{q?"Không có sinh viên phù hợp":"Lớp chưa có sinh viên"}</strong></div>}<div className="table-footer">{visible.length} sinh viên</div></section></>;
 }
-export function HistoryView({data,now,onSelect}:{data:Snapshot;now:number;onSelect:(s:Session)=>void}) {
+export function HistoryView({data,now,onSelect,onEdit,onDelete}:{data:Snapshot;now:number;onSelect:(s:Session)=>void;onEdit:(s:Session)=>void;onDelete:(s:Session)=>void}) {
   const [filter,setFilter]=useState("all");
   const sessions=data.sessions.filter(s=>filter==="all"||s.courseId===filter);
-  return <section className="panel table-panel"><div className="panel-head table-head"><div className="section-title"><span className="tiny-icon"><FileClock/></span><h2>Các buổi điểm danh</h2></div><select className="solo-select" aria-label="Lọc theo lớp" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">Tất cả lớp học</option>{data.courses.map(c=><option value={c.id} key={c.id}>{c.code}{c.sample?" (mẫu)":""}</option>)}</select></div>
-    <div className="table-scroll"><table className="history-table"><thead><tr><th>Lớp học</th><th>Ngày mở buổi</th><th>Mở / tính muộn</th><th>Đã ghi nhận</th><th>Trạng thái</th><th></th></tr></thead><tbody>{sessions.map(s=>{const c=data.courses.find(c=>c.id===s.courseId)!;return <tr key={s.id}><td><strong>{c.code}</strong>{!!c.sample&&<small className="muted"> · Mẫu</small>}</td><td>{date(s.starts)}</td><td className="number-cell">{time(s.starts)} / {time(s.late)}</td><td>{s.present} / {s.size}</td><td><LiveBadge session={s} now={now}/></td><td><button className="text-btn" onClick={()=>onSelect(s)}>Xem buổi</button></td></tr>;})}</tbody></table></div>{!sessions.length&&<div className="empty"><CalendarDays/><strong>Chưa có buổi điểm danh</strong></div>}</section>;
+  return <section className="panel table-panel"><div className="panel-head table-head"><div className="section-title"><span className="tiny-icon"><FileClock/></span><h2>Lịch &amp; lịch sử buổi học</h2></div><select className="solo-select" aria-label="Lọc theo lớp" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">Tất cả lớp học</option>{data.courses.map(c=><option value={c.id} key={c.id}>{c.code}{c.sample?" (mẫu)":""}</option>)}</select></div>
+    <div className="table-scroll"><table className="history-table"><thead><tr><th>Lớp học</th><th>Phòng học</th><th>Ngày học</th><th>Mở · Muộn · Đóng</th><th>Đã ghi nhận</th><th>Trạng thái</th><th></th></tr></thead><tbody>{sessions.map(s=>{
+      const c=data.courses.find(item=>item.id===s.courseId);
+      const endAt=effectiveClose(s);
+      return <tr key={s.id}><td><strong>{c?.code||"—"}</strong>{!!c?.sample&&<small className="muted"> · Mẫu</small>}</td><td>{s.roomLabel?<span className="room-tag">{s.roomLabel}</span>:<span className="muted">Webcam</span>}</td><td>{date(s.starts)}</td><td className="number-cell">{time(s.starts)} · <span className="late-cell">{time(s.late)}</span> · {endAt!==null?time(endAt):"Thủ công"}</td><td>{s.present} / {s.size}</td><td><LiveBadge session={s} now={now}/></td><td><div className="row-actions"><button className="text-btn" onClick={()=>onSelect(s)}>Xem buổi</button>{s.closed===null&&<button className="icon-btn" title="Chỉnh sửa buổi học" aria-label="Chỉnh sửa buổi học" onClick={()=>onEdit(s)}><Pencil size={15}/></button>}<button className="icon-btn danger-icon" title="Xóa buổi học" aria-label="Xóa buổi học" onClick={()=>onDelete(s)}><Trash2 size={15}/></button></div></td></tr>;
+    })}</tbody></table></div>{!sessions.length&&<div className="empty"><CalendarDays/><strong>Chưa có buổi điểm danh</strong></div>}</section>;
 }
