@@ -25,7 +25,10 @@ test("registration, authentication, distinct attendance books, logout and access
     assert.equal((await anon.request(book,null,{"oai-authenticated-user-id":"another-owner"})).status,401);
     assert.equal((await anon.request(account,form("foreign-form"),{Origin:"https://elsewhere.example"})).status,403);
     assert.equal((await a.request(account,form("teacher.a"))).status,200);
-    const demoA=(await a.request(book)).data;assert.equal(demoA.courses[0].code,"MI1041");
+    const demoA=(await a.request(book)).data;
+    assert.equal(demoA.courses.length,0);
+    assert.equal(demoA.courseId,null);
+    assert.equal(demoA.sessionId,null);
     const stamp=Date.now();
     const c=await a.request(book,{action:"create",code:"ET1-A",students:[{mssv:"00123",name:"Sinh viên A",group:"ET1"}],hours:{starts:stamp-5000,late:stamp+60000}});
     assert.equal(c.status,200);
@@ -33,7 +36,7 @@ test("registration, authentication, distinct attendance books, logout and access
     assert.equal((await a.request(book,scan)).data.member.status,"ontime");assert.equal((await a.request(book,scan)).data.kind,"duplicate");
     assert.equal((await b.request(account,form("teacher.b"))).status,200);
     const bCopy=(await b.request(book+"?course="+c.data.courseId+"&session="+c.data.sessionId)).data;
-    assert.ok(bCopy.courses.every(x=>x.code!=="ET1-A"));assert.notEqual(demoA.courseId,bCopy.courseId);
+    assert.ok(bCopy.courses.every(x=>x.code!=="ET1-A"));
     assert.equal((await b.request(book,scan)).status,404);assert.equal((await b.request(book,{action:"close",sessionId:c.data.sessionId})).status,404);
     const previousCookie=a.getCookie();
     assert.equal((await a.request(account,{action:"logout"})).status,200);
@@ -173,11 +176,31 @@ test("shared rooms, weekly recurring schedules, edit, delete, auto-close, and ro
     const autoClosed=await a.request(book,{
       action:"create",
       code:"ET2011",
-      students:[{mssv:"20260010",name:"Phạm D",group:"ET2"}],
+      students:[{mssv:"20260010",name:"Phạm D",group:"ET2"},{mssv:"20260011",name:"Nguyễn E",group:"ET2"}],
       hours:{starts:now-3600000,late:now-3000000,closesAt:now-60000},
     });
     assert.equal(autoClosed.status,200);
     const blockedScan=await a.request(book,{action:"scan",sessionId:autoClosed.data.sessionId,raw:"20260010",scanned:Date.now()});
     assert.equal(blockedScan.status,409);
+
+    // Update course code/title, delete a student, and delete a course cleanly.
+    const renamedCourse=await a.request(book,{action:"update_course",courseId:autoClosed.data.courseId,code:"ET2012",title:"Điện tử mới"});
+    assert.equal(renamedCourse.status,200);
+    const afterCourseEdit=(await a.request(book+"?course="+autoClosed.data.courseId)).data;
+    assert.equal(afterCourseEdit.courses.find(c=>c.id===autoClosed.data.courseId).code,"ET2012");
+
+    // Non-owner cannot update or delete another instructor's course.
+    assert.equal((await b.request(book,{action:"update_course",courseId:autoClosed.data.courseId,code:"HACK",title:""})).status,404);
+    assert.equal((await b.request(book,{action:"delete_course",courseId:autoClosed.data.courseId})).status,404);
+
+    // Delete student from course.
+    assert.equal((await a.request(book,{action:"delete_student",courseId:autoClosed.data.courseId,mssv:"20260011"})).status,200);
+    const afterStudentDelete=(await a.request(book+"?course="+autoClosed.data.courseId)).data;
+    assert.equal(afterStudentDelete.students.length,1);
+
+    // Delete course cascades sessions & students.
+    assert.equal((await a.request(book,{action:"delete_course",courseId:autoClosed.data.courseId})).status,200);
+    const afterCourseDelete=(await a.request(book)).data;
+    assert.ok(afterCourseDelete.courses.every(c=>c.id!==autoClosed.data.courseId));
   }finally{db.close();}
 });

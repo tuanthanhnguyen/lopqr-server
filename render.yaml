@@ -17,3 +17,6 @@ services:
         fromDatabase:
           name: lopqr-db
           property: connectionString
+      # Optional comma-separated list of usernames granted sysadmin access:
+      # - key: ADMIN_USERNAMES
+      #   value: admin

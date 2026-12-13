@@ -388,6 +388,27 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     assert.equal(cleanSess.cameraSync.state, "clean");
     assert.equal(cleanSess.cameraSync.flagged, false);
     assert.equal(cleanSnap.members.find(m => m.mssv === "S002").status, "ontime");
+
+    // Room rename & delete: non-creator instructor is denied (403), creator or admin succeeds.
+    assert.equal((await teacherB(admin, { action: "rename", roomId, label: "D9-999" })).status, 403);
+    assert.equal((await teacherB(admin, { action: "delete", roomId })).status, 403);
+
+    await success(teacherA(admin, { action: "rename", roomId, label: "D9-206" }));
+    assert.equal((await success(teacherA(admin))).rooms.find(r => r.id === roomId).label, "D9-206");
+
+    const delRoom = await success(teacherA(admin, { action: "delete", roomId }));
+    assert.equal(delRoom.deleted, roomId);
+    assert.equal(delRoom.detachedSessions, 2);
+
+    // Room is gone, device token is rejected with 401, and session attendance data is preserved.
+    assert.ok(!(await success(teacherA(admin))).rooms.some(r => r.id === roomId));
+    assert.equal((await esp(devices + "/session", null, token)).status, 401);
+    const afterRoomDelete = await success(teacherA(attendance + "?session=" + classA.sessionId));
+    const detachedSess = afterRoomDelete.sessions.find(s => s.id === classA.sessionId);
+    assert.equal(detachedSess.roomId, null);
+    assert.equal(detachedSess.roomLabel, null);
+    assert.equal(afterRoomDelete.members.find(m => m.mssv === "S001").status, "ontime");
+    assert.equal(afterRoomDelete.members.find(m => m.mssv === "S002").status, "ontime");
   } finally {
     db.close();
   }

@@ -74,7 +74,7 @@ const server = http.createServer(async (req, res) => {
       const fwd = publicOrigin ? req.headers["x-forwarded-for"] : undefined;
       const clientIp =
         (typeof fwd === "string" && fwd.split(",")[0]?.trim()) || req.socket.remoteAddress || "unknown";
-      const reply = await serveApi(new Request(url, options), db, null, clientIp);
+      const reply = await serveApi(new Request(url, options), db, null, clientIp, process.env.ADMIN_USERNAMES);
       res.writeHead(reply.status, Object.fromEntries(reply.headers.entries()));
       res.end(await reply.text());
       return;

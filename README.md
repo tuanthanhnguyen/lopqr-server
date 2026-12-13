@@ -7,7 +7,7 @@ Sổ điểm danh bằng webcam cho giảng viên. Mỗi giảng viên tự tạ
 1. Cài Node.js 24 LTS nếu máy chưa có Node. Giải nén toàn bộ gói ZIP.
 2. Mở thư mục vừa giải nén trong VS Code. Chọn **Terminal → New Terminal**.
 3. Chạy `npm start`, sau đó mở **http://localhost:3000** bằng Edge hoặc Chrome.
-4. Chọn **Tạo tài khoản** rồi đặt tên đăng nhập và mật khẩu của bạn. Mở lớp mẫu MI1041 để thử webcam.
+4. Chọn **Tạo tài khoản** rồi đặt tên đăng nhập và mật khẩu của bạn. Tài khoản đầu tiên đăng ký (hoặc các tên đăng nhập trong biến môi trường `ADMIN_USERNAMES`) sẽ có quyền **Quản trị hệ thống** (Sysadmin).
 
 Gói tải về đã có bản dựng trong `built/`. Lệnh chạy trên chỉ dùng Node.js và thư viện có sẵn của Node. Giữ thư mục `data/` khi nâng cấp. Để sao lưu bản trên laptop, dừng máy chủ trước rồi sao chép thư mục này tới vị trí riêng tư. Địa chỉ localhost chỉ truy cập được trên máy đang chạy ứng dụng.
 

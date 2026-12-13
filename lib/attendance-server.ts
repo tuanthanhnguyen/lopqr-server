@@ -1,7 +1,7 @@
 import type { Course, Session, SessionHours, Student, Member, Snapshot, RoomSummary, CameraSyncInfo } from "./attendance-types";
 import { effectiveClose, phase, computeCameraSync } from "./clock";
 import type { CameraRoomSyncFields } from "./clock";
-import { validateRoster, resolveQr } from "./roster";
+import { validateRoster, resolveQr, cleanMssv, validMssv } from "./roster";
 
 export class RequestIssue extends Error {
   constructor(message: string, public status = 400, public extra: object = {}) { super(message); }
@@ -10,12 +10,6 @@ const studentFields = 'mssv, name, student_group AS "group"';
 const memberFields = studentFields + ", scanned, received, status";
 const MAX_MS = 8640000000000000;
 const WEEK_MS = 7 * 86400000;
-const sampleStudents = [
-  ["20260001", "Nguyễn Minh Anh", "ET1"], ["20260002", "Trần Gia Bảo", "ET1"],
-  ["20260003", "Lê Hoàng Dương", "ET2"], ["20260004", "Phạm Thu Hà", "ET1"],
-  ["20260005", "Đỗ Quốc Huy", "ET2"], ["20260006", "Vũ Khánh Linh", "ET1"],
-  ["20260007", "Bùi Phương Mai", "ET1"], ["20260008", "Hoàng Hải Nam", "ET2"],
-].map(([mssv,name,group]) => ({ mssv,name,group }));
 
 function rosterInserts(db: D1Database, courseId: string, rows: Student[]) {
   const inserts: D1PreparedStatement[] = [];
@@ -164,22 +158,19 @@ async function owned(db: D1Database, owner: string, id: string) {
   if (!id || !await db.prepare("SELECT id FROM courses WHERE id=? AND owner=?").bind(id,owner).first()) throw new RequestIssue("Không tìm thấy lớp học này.",404);
 }
 
-async function initialSample(db: D1Database, owner: string) {
-  const id = "demo-"+owner, sessionId = "buoi-"+id;
-  const starts = Math.floor(Date.now()/60000)*60000;
-  await db.batch([
-    db.prepare("INSERT INTO courses(id,owner,code,title,sample,created) VALUES(?,?,?,?,1,?) ON CONFLICT(id) DO NOTHING").bind(id,owner,"MI1041","Lớp thực hành QR",starts),
-    ...rosterInserts(db,id,sampleStudents),
-    db.prepare("INSERT INTO sessions(id,course_id,starts,late) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING").bind(sessionId,id,starts,starts+15*60000),
-    copyRoster(db,id,starts),
-  ]);
-}
-
 export async function snapshot(db: D1Database, owner: string, wantedCourse: string|null, wantedSession: string|null): Promise<Snapshot> {
   const now = Date.now();
   const courseQuery = db.prepare("SELECT c.id,c.code,c.title,c.sample,c.created,(SELECT COUNT(*) FROM students s WHERE s.course_id=c.id) AS size FROM courses c WHERE owner=? ORDER BY c.sample,c.created DESC").bind(owner);
-  let courses = (await courseQuery.all<Course>()).results;
-  if (!courses.length) { await initialSample(db,owner); courses = (await courseQuery.all<Course>()).results; }
+  const courses = (await courseQuery.all<Course>()).results;
+  const rooms = (await db.prepare(
+    'SELECT id,label,token_issued AS "issuedAt",revision,' +
+    'last_seen_at AS "lastSeenAt",last_clean_at AS "lastCleanAt",' +
+    'pending_count AS "pendingCount",review_count AS "reviewCount" ' +
+    'FROM camera_rooms ORDER BY LOWER(label),id'
+  ).all<RoomSummary>()).results;
+  if (!courses.length) {
+    return { courses: [], sessions: [], rooms, courseId: null, sessionId: null, students: [], members: [], now };
+  }
   const sessionRows = (await db.prepare(
     'SELECT b.id,b.course_id AS "courseId",b.starts,b.late,b.closes_at AS "closesAt",b.closed,' +
     'b.room_id AS "roomId",r.label AS "roomLabel",b.series_id AS "seriesId",' +
@@ -191,12 +182,6 @@ export async function snapshot(db: D1Database, owner: string, wantedCourse: stri
     'WHERE c.owner=? GROUP BY b.id,r.id,r.label ' +
     'ORDER BY (b.closed IS NULL) DESC,b.starts DESC,b.id DESC'
   ).bind(owner).all<Omit<Session, "cameraSync" | "closeCacheFlagged"> & { closeCacheFlagged: number | boolean }>()).results;
-  const rooms = (await db.prepare(
-    'SELECT id,label,token_issued AS "issuedAt",revision,' +
-    'last_seen_at AS "lastSeenAt",last_clean_at AS "lastCleanAt",' +
-    'pending_count AS "pendingCount",review_count AS "reviewCount" ' +
-    'FROM camera_rooms ORDER BY LOWER(label),id'
-  ).all<RoomSummary>()).results;
   const roomById = new Map(rooms.map(r => [r.id, r]));
   const sessions: Session[] = sessionRows.map(s => {
     const room = s.roomId ? (roomById.get(s.roomId) ?? null) : null;
@@ -224,7 +209,7 @@ export async function snapshot(db: D1Database, owner: string, wantedCourse: stri
 function parseRows(rows: unknown) {
   try { return validateRoster(rows); } catch (e) { throw new RequestIssue((e as Error).message); }
 }
-type Action = { action?:string; courseId?:string; sessionId?:string; code?:string; title?:string; students?:unknown; hours?:unknown; raw?:unknown; scanned?:unknown; force?:unknown };
+type Action = { action?:string; courseId?:string; sessionId?:string; code?:string; title?:string; mssv?:unknown; students?:unknown; hours?:unknown; raw?:unknown; scanned?:unknown; force?:unknown };
 
 export async function change(db: D1Database, owner: string, input: Action, received: number) {
   if (input.action === "create") {
@@ -263,6 +248,40 @@ export async function change(db: D1Database, owner: string, input: Action, recei
     await db.batch(planned.flatMap(item => [insertSession(db, id, item), copyRosterForSession(db, id, item.id)]));
     const sessionIds = planned.map(p => p.id);
     return { courseId:id, sessionId:sessionIds[0], sessionIds };
+  }
+  if (input.action==="update_course") {
+    const id=String(input.courseId||""); await owned(db,owner,id);
+    const code=String(input.code||"").trim().toUpperCase(), title=String(input.title||"").trim();
+    if (!code || code.length>32 || title.length>120) throw new RequestIssue("Nhập mã lớp từ 1–32 ký tự và tên lớp tối đa 120 ký tự.");
+    try {
+      await db.prepare("UPDATE courses SET code=?,title=? WHERE id=? AND owner=?").bind(code,title,id,owner).run();
+    } catch (e) {
+      if (String(e).includes("UNIQUE constraint") || (e as { code?: string })?.code === "23505") throw new RequestIssue("Bạn đã có một lớp với mã này.",409);
+      throw e;
+    }
+    return { courseId:id };
+  }
+  if (input.action==="delete_course") {
+    const id=String(input.courseId||""); await owned(db,owner,id);
+    await db.batch([
+      db.prepare("DELETE FROM camera_scan_events WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(id),
+      db.prepare("DELETE FROM camera_room_sessions WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(id),
+      db.prepare("DELETE FROM session_students WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(id),
+      db.prepare("DELETE FROM sessions WHERE course_id=?").bind(id),
+      db.prepare("DELETE FROM students WHERE course_id=?").bind(id),
+      db.prepare("DELETE FROM courses WHERE id=? AND owner=?").bind(id,owner),
+    ]);
+    return { deleted:id };
+  }
+  if (input.action==="delete_student") {
+    const id=String(input.courseId||""); await owned(db,owner,id);
+    const mssv=cleanMssv(input.mssv);
+    if (!validMssv(mssv)) throw new RequestIssue("MSSV không hợp lệ.");
+    await db.batch([
+      db.prepare("DELETE FROM session_students WHERE mssv=? AND scanned IS NULL AND session_id IN (SELECT id FROM sessions WHERE course_id=? AND closed IS NULL)").bind(mssv,id),
+      db.prepare("DELETE FROM students WHERE course_id=? AND mssv=?").bind(id,mssv),
+    ]);
+    return { courseId:id, deletedMssv:mssv };
   }
   const sessionId=String(input.sessionId||"");
   const session=await db.prepare(

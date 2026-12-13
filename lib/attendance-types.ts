@@ -8,6 +8,7 @@ export type CameraSyncInfo = {
   reviewCount: number | null;
   flagged: boolean;
 };
+export type UserRole = "admin" | "instructor";
 export type Student = { mssv: string; name: string; group: string };
 export type Member = Student & { scanned: number | null; received: number | null; status: "ontime" | "late" | null };
 export type Course = { id: string; code: string; title: string; sample: number; size: number; created: number };
@@ -35,12 +36,14 @@ export type RoomSummary = {
   lastCleanAt: number | null;
   pendingCount: number | null;
   reviewCount: number | null;
+  ownerUsername?: string | null;
+  canDelete?: boolean;
 };
 export type Snapshot = {
   courses: Course[];
   sessions: Session[];
   rooms: RoomSummary[];
-  courseId: string;
+  courseId: string | null;
   sessionId: string | null;
   students: Student[];
   members: Member[];

@@ -1,4 +1,5 @@
 import { current,accountStatus,accountAction } from "./accounts";
+import { adminAction, adminOverview } from "./admin-server";
 import { RequestIssue,snapshot,change } from "./attendance-server";
 
 import {
@@ -34,7 +35,7 @@ async function readBody(req:Request,max:number) {
   return data;
 }
 // Only the managed Sites adapter is permitted to supply a verified legacy identity.
-export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwner:string|null, ip:string) {
+export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwner:string|null, ip:string, adminUsernames?:string) {
   const received=Date.now(),url=new URL(req.url);
   const devicePath = url.pathname.startsWith(deviceBasePath + "/");
   try{
@@ -78,16 +79,25 @@ export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwn
     }
     if(req.method!=="GET" && req.method!=="POST")return json({error:"Phương thức không hợp lệ."},405);
     if(url.pathname==="/api/account"){
-      if(req.method==="GET")return json(await accountStatus(db,req,verifiedOwner));
-      const result=await accountAction(db,req,await readBody(req,3000),verifiedOwner,ip);
+      if(req.method==="GET")return json(await accountStatus(db,req,verifiedOwner,adminUsernames));
+      const result=await accountAction(db,req,await readBody(req,3000),verifiedOwner,ip,adminUsernames);
       return json(result.data,200,result.header);
     }
-    if(url.pathname!=="/api/attendance" && url.pathname!=="/api/cameras")return json({error:"Không tìm thấy trang."},404);
-    const session=await current(db,req);
+    if(url.pathname!=="/api/attendance" && url.pathname!=="/api/cameras" && url.pathname!=="/api/admin")return json({error:"Không tìm thấy trang."},404);
+    const session=await current(db,req,adminUsernames);
     if(!session)throw new RequestIssue("Đăng nhập LớpQR để mở sổ điểm danh.",401);
+    if (url.pathname === "/api/admin") {
+      if (session.role !== "admin") {
+        throw new RequestIssue("Chỉ quản trị viên hệ thống mới có quyền truy cập.", 403);
+      }
+      return json(req.method === "GET"
+        ? await adminOverview(db, received, adminUsernames)
+        : await adminAction(db, session, await readBody(req, 4096), received, adminUsernames));
+    }
     if (url.pathname === "/api/cameras") {
-      return json(req.method === "GET" ? await cameraRooms(db, session.owner, received) :
-        await changeCameraRoom(db, session.owner, await readBody(req, 4096), received));
+      const isAdmin = session.role === "admin";
+      return json(req.method === "GET" ? await cameraRooms(db, session.owner, received, isAdmin) :
+        await changeCameraRoom(db, session.owner, await readBody(req, 4096), received, isAdmin));
     }
     if(req.method==="GET")return json(await snapshot(db,session.owner,url.searchParams.get("course"),url.searchParams.get("session")));
     return json(await change(db,session.owner,await readBody(req,500000),received));

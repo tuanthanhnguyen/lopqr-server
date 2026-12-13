@@ -1,10 +1,12 @@
 "use client";
 import { useCallback,useEffect,useRef,useState, type FormEvent } from "react";
-import { AlertCircle, BookOpenText, Code2, Eye, EyeOff, Fingerprint, LoaderCircle, ScanQrCode } from "lucide-react";
+import { AlertCircle, BookOpenText, Code2, Eye, EyeOff, LoaderCircle, ScanQrCode } from "lucide-react";
 import { api } from "../../lib/browser-tools";
+import type { UserRole } from "../../lib/attendance-types";
 import Dashboard from "./dashboard";
+import { ThemeToggle } from "./ui";
 
-type User={username:string};
+type User={username:string; role:UserRole};
 type AccountStatus={user:User|null;previous:boolean};
 type Props={legacyUrl?:string;sourceUrl?:string};
 export default function Portal({legacyUrl,sourceUrl}:Props){
@@ -35,11 +37,11 @@ export default function Portal({legacyUrl,sourceUrl}:Props){
     catch(e){setConnection((e as Error).message);}
   }
   function submit(e:FormEvent){e.preventDefault();void authenticate(mode);}
-  if(user)return <>{connection&&<div className="account-network" role="alert">{connection}<button className="text-btn" onClick={()=>void sync()}>Thử lại</button></div>}<Dashboard key={user.username} username={user.username} onLogout={logout} onExpired={sync} sourceUrl={sourceUrl}/></>;
-  return <main className="auth-shell"><div className="auth-wrap"><div className="auth-brand"><span className="brand-icon"><ScanQrCode size={26}/></span><span>Lớp<span className="brand-accent">QR</span></span></div>
+  if(user)return <>{connection&&<div className="account-network" role="alert">{connection}<button className="text-btn" onClick={()=>void sync()}>Thử lại</button></div>}<Dashboard key={user.username+":"+user.role} username={user.username} role={user.role} onLogout={logout} onExpired={sync} sourceUrl={sourceUrl}/></>;
+  return <main className="auth-shell"><ThemeToggle className="floating"/><div className="auth-wrap"><div className="auth-brand"><span className="brand-icon"><ScanQrCode size={26}/></span><span>Lớp<span className="brand-accent">QR</span></span></div>
     <section className="auth-card"><div className="auth-art" aria-hidden="true"><div className="auth-grid"/><div className="auth-art-symbol"><BookOpenText size={42} strokeWidth={1.4}/></div></div>
     <div className="auth-content">{loading?<div className="auth-loading"><LoaderCircle size={19}/>Đang mở sổ điểm danh…</div>:<>
-    <h1>{mode==="login"?"Đăng nhập giảng viên":"Tạo tài khoản giảng viên"}</h1><p className="auth-sub">{mode==="login"?"Mở lớp học và sổ điểm danh của bạn.":"Mỗi tài khoản có danh sách lớp và sổ điểm danh riêng."}</p>
+    <h1>{mode==="login"?"Đăng nhập giảng viên":"Tạo tài khoản mới"}</h1><p className="auth-sub">{mode==="login"?"Mở lớp học, lịch buổi học và sổ điểm danh của bạn.":"Mỗi tài khoản có danh sách lớp riêng và dùng chung phòng camera."}</p>
     <div className="auth-tabs"><button aria-pressed={mode==="login"} className={mode==="login"?"selected":""} onClick={()=>switchTo("login")}>Đăng nhập</button><button aria-pressed={mode==="register"} className={mode==="register"?"selected":""} onClick={()=>switchTo("register")}>Tạo tài khoản</button></div>
     <form onSubmit={submit}><label className="field">Tên đăng nhập<input required autoCapitalize="none" autoCorrect="off" spellCheck={false} autoComplete="username" minLength={3} maxLength={40} placeholder="VD: giangvien.et1" value={username} onChange={e=>setUsername(e.target.value)}/></label>
     <div className="auth-password"><label className="field">Mật khẩu<input type={visible?"text":"password"} required minLength={mode==="register"?12:1} maxLength={128} autoComplete={mode==="register"?"new-password":"current-password"} placeholder={mode==="register"?"Tối thiểu 12 ký tự":"Nhập mật khẩu"} value={password} onChange={e=>setPassword(e.target.value)}/></label><button tabIndex={0} type="button" className="icon-btn" aria-label={visible?"Ẩn mật khẩu":"Hiện mật khẩu"} onClick={()=>setVisible(!visible)}>{visible?<EyeOff size={17}/>:<Eye size={17}/>}</button></div>

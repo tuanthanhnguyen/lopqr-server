@@ -3,8 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Camera, Keyboard, ShieldCheck, ScanLine, Video, VideoOff, QrCode, AlertCircle, ExternalLink } from "lucide-react";
 import { script } from "../../lib/browser-tools";
 
-type Props={enabled:boolean;sessionId:string|null; onRead:(s:string)=>Promise<void>;manual:()=>void; samples:()=>void; hasStudents:boolean};
-export default function CameraPanel({enabled,sessionId,onRead,manual,samples,hasStudents}:Props) {
+type Props={enabled:boolean;sessionId:string|null;onRead:(s:string)=>Promise<void>;manual:()=>void};
+export default function CameraPanel({enabled,sessionId,onRead,manual}:Props) {
   const video=useRef<HTMLVideoElement>(null), stream=useRef<MediaStream|null>(null);
   const epoch=useRef(0), loop=useRef<ReturnType<typeof setTimeout>|null>(null);
   const read=useRef(onRead);read.current=onRead;
@@ -61,6 +61,6 @@ export default function CameraPanel({enabled,sessionId,onRead,manual,samples,has
       <span className="screen-instruction">{mode==="on"?"Giữ mã QR giữa khung quét":"Đưa mã QR sinh viên vào khung quét"}</span></div>
     <div className="scanner-controls"><button className="btn primary" onClick={mode==="off"?start:stop} disabled={!enabled||mode==="starting"}>{mode==="on"?<VideoOff/>:<Camera/>}{mode==="on"?"Tắt webcam":mode==="starting"?"Đang mở…":"Bật webcam"}</button><button className="btn" onClick={manual} disabled={!enabled}><Keyboard/>Nhập mã</button></div>
     {error&&<div className="inline-error" role="alert"><AlertCircle size={17}/><div>{error}{embedded&&<a href={typeof window!=="undefined"?window.location.href:"/"} target="_blank" rel="noreferrer">Mở trang riêng <ExternalLink size={13}/></a>}</div></div>}
-    <div className="scanner-foot"><span><ShieldCheck size={14}/>Hình ảnh ở lại thiết bị</span><button className="text-btn" disabled={!hasStudents} onClick={samples}><QrCode size={14}/>QR quét thử</button></div>
+    <div className="scanner-foot"><span><ShieldCheck size={14}/>Hình ảnh xử lý cục bộ trên thiết bị</span></div>
   </section>;
 }

@@ -55,7 +55,7 @@ function RosterEditor({onChange}:{onChange:(rows:Student[],error:string)=>void})
     }catch(e){const msg=(e as Error).message;setFeedback(msg);onChange([],msg);}
     finally{setLoading(false);if(file.current)file.current.value="";}
   }
-  return <div className="roster-editor"><div className="editor-tools"><button type="button" className="btn compact" onClick={()=>file.current?.click()} disabled={loading}><Upload/>{loading?"Đang đọc…":"Nhập Excel / CSV"}</button><button type="button" className="text-btn" onClick={()=>downloadCsv([["MSSV","Họ tên","Lớp sinh viên"],["20260001","Nguyễn Minh Anh","ET1"],["20260002","Trần Gia Bảo","ET1"]],"danh-sach-mau.csv")}><Download size={14}/>Tệp mẫu</button><input ref={file} type="file" className="sr-only" aria-label="Chọn tệp danh sách" accept=".xlsx,.csv,.tsv,.txt" onChange={e=>void load(e.target.files?.[0])}/></div>
+  return <div className="roster-editor"><div className="editor-tools"><button type="button" className="btn compact" onClick={()=>file.current?.click()} disabled={loading}><Upload/>{loading?"Đang đọc…":"Nhập Excel / CSV"}</button><button type="button" className="text-btn" onClick={()=>downloadCsv([["MSSV","Họ tên","Lớp sinh viên"],["20260001","Nguyễn Minh Anh","ET1"],["20260002","Trần Gia Bảo","ET1"]],"danh-sach-mau.csv")}><Download size={14}/>Tải tệp mẫu CSV</button><input ref={file} type="file" className="sr-only" aria-label="Chọn tệp danh sách" accept=".xlsx,.csv,.tsv,.txt" onChange={e=>void load(e.target.files?.[0])}/></div>
   <div className="editor-tabs"><button type="button" className={mode==="paste"?"active":""} onClick={()=>{setMode("paste");setSingle({mssv:"",name:"",group:""});update(text);}}>Dán bảng từ Excel</button><button type="button" className={mode==="single"?"active":""} onClick={()=>setMode("single")}>Thêm từng người</button></div>
   {mode==="paste"?<label className="field"><span className="field-hint">Ba cột theo thứ tự MSSV, Họ tên, Lớp sinh viên.</span><textarea aria-label="Danh sách sinh viên" rows={4} value={text} onChange={e=>update(e.target.value)} placeholder={"20260001\tNguyễn Minh Anh\tET1\n20260002\tTrần Gia Bảo\tET1"} spellCheck={false}/></label>:<div className="single-row">
     <label className="field">MSSV<input value={single.mssv} onChange={e=>editSingle({...single,mssv:e.target.value})} placeholder="20260001"/></label><label className="field">Họ tên<input value={single.name} onChange={e=>editSingle({...single,name:e.target.value})} placeholder="Nguyễn Minh Anh"/></label><label className="field">Lớp sinh viên<input value={single.group} onChange={e=>editSingle({...single,group:e.target.value})} placeholder="ET1"/></label><button type="button" className="btn compact" onClick={add}><Plus/>Thêm vào danh sách</button></div>}
@@ -136,7 +136,7 @@ function ScheduleFields({draft,set,rooms,showRepeat,isEdit}:{draft:ScheduleDraft
       <label className="field">Phòng học
         <select value={draft.roomId} onChange={e=>set({...draft,roomId:e.target.value})}>
           <option value="">Không gắn phòng (chỉ webcam)</option>
-          {rooms.map(r=><option key={r.id} value={r.id}>{r.label}{r.issuedAt!==null?" · Đã cấp camera":""}</option>)}
+          {rooms.map(r=><option key={r.id} value={r.id}>{r.label}{r.issuedAt!==null?" · Đã ghép camera":""}</option>)}
         </select>
       </label>
       <label className="field">{isEdit?"Mốc giờ lớp (GMT+7)":"Giờ bắt đầu lớp (GMT+7)"}
@@ -155,9 +155,9 @@ function ScheduleFields({draft,set,rooms,showRepeat,isEdit}:{draft:ScheduleDraft
         <label className="inline-check"><input type="checkbox" checked={draft.autoClose} onChange={e=>set({...draft,autoClose:e.target.checked})}/>Tự động đóng buổi</label>
       </div>
     </div>
-    {calc.starts!==undefined&&calc.late!==undefined&&<div className="schedule-preview" role="status">
+    {calc.starts!==undefined&&calc.late!==undefined&&calc.classStartMs!==undefined&&<div className="schedule-preview" role="status">
       <Clock3 size={15}/>
-      <span>Mở <strong>{fmtMoment(calc.starts,baseDate)}</strong> · Muộn từ <strong>{fmtMoment(calc.late,baseDate)}</strong> · {calc.closesAt!=null?<>Đóng <strong>{fmtMoment(calc.closesAt,baseDate)}</strong></>:<strong>Đóng thủ công</strong>}</span>
+      <span>Mở điểm danh <strong>{fmtMoment(calc.starts,baseDate)}</strong> → Vào lớp <strong>{fmtMoment(calc.classStartMs,baseDate)}</strong> → Tính muộn <strong>{fmtMoment(calc.late,baseDate)}</strong> → {calc.closesAt!=null?<>Đóng <strong>{fmtMoment(calc.closesAt,baseDate)}</strong></>:<strong>Đóng thủ công</strong>}</span>
     </div>}
     {showRepeat&&<div className="schedule-repeat">
       <label className="field"><span className="field-inline-label"><Repeat size={14}/>Lặp lại hàng tuần</span>
@@ -165,12 +165,12 @@ function ScheduleFields({draft,set,rooms,showRepeat,isEdit}:{draft:ScheduleDraft
       </label>
       <p className="repeat-hint">{lastWeekMs?<>Tạo <strong>{repeatCount} buổi</strong> mỗi tuần cùng khung giờ, buổi cuối ngày <strong>{date(lastWeekMs)}</strong>.</>:"Nhập 1 cho buổi đơn lẻ, hoặc 2–20 tuần để lên lịch cả học kỳ."}</p>
     </div>}
-    <p className="field-hint"><DoorOpen size={13}/> Giờ Việt Nam (GMT+7). Quét đúng mốc “Đi muộn từ” được ghi là đi muộn.</p>
+    <p className="field-hint"><DoorOpen size={13}/> Giờ Việt Nam (GMT+7). Sinh viên quét từ mốc “Tính muộn” trở đi sẽ được ghi nhận là đi muộn.</p>
   </div>;
 }
 
-export function CourseForm({type,course,session,rooms,now,submit,onClose}:{type:"create"|"import"|"open"|"edit";course?:Course;session?:Session;rooms:RoomSummary[];now:number;submit:FormAction;onClose:()=>void}) {
-  const [code,setCode]=useState(""),[title,setTitle]=useState(""),[startSession,setStartSession]=useState(true);
+export function CourseForm({type,course,session,rooms,now,submit,onClose}:{type:"create"|"edit_course"|"import"|"open"|"edit";course?:Course;session?:Session;rooms:RoomSummary[];now:number;submit:FormAction;onClose:()=>void}) {
+  const [code,setCode]=useState(()=>type==="edit_course"?course?.code||"":""),[title,setTitle]=useState(()=>type==="edit_course"?course?.title||"":""),[startSession,setStartSession]=useState(true);
   const [draft,setDraft]=useState<ScheduleDraft>(()=>initialDraft(now,type==="edit"?session:undefined));
   const [students,setStudents]=useState<Student[]>([]),[rosterError,setRosterError]=useState(""),[error,setError]=useState(""),[busy,setBusy]=useState(false);
   function close(){if(!busy)onClose();}
@@ -190,7 +190,10 @@ export function CourseForm({type,course,session,rooms,now,submit,onClose}:{type:
         times=computed.hours;
       }
       setBusy(true);
-      if(type==="edit"){
+      if(type==="edit_course"){
+        if(!course)throw new Error("Không tìm thấy lớp học để chỉnh sửa.");
+        await submit({action:"update_course",courseId:course.id,code,title});
+      }else if(type==="edit"){
         if(!session)throw new Error("Không tìm thấy buổi học để chỉnh sửa.");
         await submit({action:"update_session",sessionId:session.id,hours:{starts:times!.starts,late:times!.late,closesAt:times!.closesAt??null,roomId:times!.roomId??null}});
       }else if(type==="open"){
@@ -203,25 +206,34 @@ export function CourseForm({type,course,session,rooms,now,submit,onClose}:{type:
     } catch(e){setError((e as Error).message);}finally{setBusy(false);}
   }
 
-  const heading=type==="create"?"Tạo lớp học":type==="import"?"Nhập danh sách sinh viên":type==="edit"?"Chỉnh sửa buổi học":"Lên lịch buổi điểm danh";
-  const sub=type==="create"?"Thiết lập lớp và lịch buổi điểm danh đầu tiên.":type==="edit"?[course?.code,session?date(session.starts):""].filter(Boolean).join(" · "):[course?.code,course?.title].filter(Boolean).join(" · ");
-  const actionLabel=type==="create"?"Tạo lớp học":type==="import"?"Lưu danh sách":type==="edit"?"Lưu thay đổi":Number.isInteger(parsedRepeat)&&parsedRepeat>1?"Lên lịch "+parsedRepeat+" buổi":"Tạo buổi điểm danh";
+  const heading=type==="create"?"Tạo lớp học":type==="edit_course"?"Sửa thông tin lớp học":type==="import"?"Nhập danh sách sinh viên":type==="edit"?"Chỉnh sửa buổi học":"Lên lịch buổi điểm danh";
+  const sub=type==="create"?"Thiết lập lớp học phần, danh sách sinh viên và lịch điểm danh.":type==="edit_course"?course?.code:type==="edit"?[course?.code,session?date(session.starts):""].filter(Boolean).join(" · "):[course?.code,course?.title].filter(Boolean).join(" · ");
+  const actionLabel=type==="create"?"Tạo lớp học":type==="edit_course"?"Lưu thay đổi":type==="import"?"Lưu danh sách":type==="edit"?"Lưu thay đổi":Number.isInteger(parsedRepeat)&&parsedRepeat>1?"Lên lịch "+parsedRepeat+" buổi":"Tạo buổi điểm danh";
 
-  return <Modal wide title={heading} subtitle={sub} onClose={close}>
+  return <Modal wide={type!=="edit_course"} title={heading} subtitle={sub} onClose={close}>
   <form onSubmit={save}><div className="modal-body">
-    {type==="create"&&<div className="field-grid code-grid"><label className="field">Mã lớp học<input required maxLength={32} autoFocus placeholder="VD: MI1041" value={code} onChange={e=>setCode(e.target.value)}/></label><label className="field">Tên lớp <span className="optional">(tùy chọn)</span><input maxLength={120} placeholder="Tên học phần" value={title} onChange={e=>setTitle(e.target.value)}/></label></div>}
+    {(type==="create"||type==="edit_course")&&<div className="field-grid code-grid"><label className="field">Mã lớp học<input required maxLength={32} autoFocus placeholder="VD: IT3080" value={code} onChange={e=>setCode(e.target.value)}/></label><label className="field">Tên lớp <span className="optional">(tùy chọn)</span><input maxLength={120} placeholder="VD: Mạng máy tính" value={title} onChange={e=>setTitle(e.target.value)}/></label></div>}
     {(type==="create"||type==="import")&&<div className="form-section">{type==="create"&&<h3><FileSpreadsheet size={17}/>Danh sách sinh viên</h3>}{type==="import"&&<p className="field-hint">MSSV đã có sẽ được giữ nguyên. Sinh viên mới sẽ được thêm vào các buổi đang mở hoặc sắp diễn ra.</p>}
     <RosterEditor onChange={(r,err)=>{setStudents(r);setRosterError(err);setError("");}}/></div>}
     {type==="create"&&<label className="check-line"><input type="checkbox" checked={startSession} onChange={e=>setStartSession(e.target.checked)}/><CalendarClock size={17}/>Lên lịch buổi điểm danh đầu tiên</label>}
     {showSchedule&&<ScheduleFields draft={draft} set={setDraft} rooms={rooms} showRepeat={showRepeat} isEdit={type==="edit"}/>}
     <FormError error={error}/></div><Footer busy={busy} onClose={close} action={actionLabel}/></form></Modal>;
 }
-export function SampleQr({students,onClose}:{students:Student[];onClose:()=>void}) {
-  const [selected,setSelected]=useState(students[0]?.mssv||""),[img,setImg]=useState(""),[error,setError]=useState("");
-  useEffect(()=>{let current=true;setImg("");setError("");if(selected)qrImage(selected).then(url=>{if(current)setImg(url);}).catch(e=>{if(current)setError(e.message);});return()=>{current=false;};},[selected]);
-  return <Modal title="QR quét thử" subtitle="Mở ảnh QR trên điện thoại rồi đưa trước webcam." onClose={onClose}><div className="modal-body"><label className="field">Sinh viên<select value={selected} onChange={e=>setSelected(e.target.value)}>{students.map(s=><option key={s.mssv} value={s.mssv}>{s.name} · {s.mssv}</option>)}</select></label><div className="sample-qr">{img?<img src={img} alt={"QR chứa MSSV "+selected}/>:<QrCode size={70}/>}</div><p className="qr-id">MSSV <strong>{selected}</strong></p><FormError error={error}/></div><div className="modal-footer"><button className="btn" onClick={onClose}>Đóng</button>{img&&<a href={img} className="btn primary" download={"QR-"+selected+".png"}><Download/>Tải ảnh QR</a>}</div></Modal>;
+
+export function StudentQrModal({student,onClose}:{student:Student;onClose:()=>void}) {
+  const [img,setImg]=useState(""),[error,setError]=useState("");
+  useEffect(()=>{let current=true;setImg("");setError("");qrImage(student.mssv).then(url=>{if(current)setImg(url);}).catch(e=>{if(current)setError(e.message);});return()=>{current=false;};},[student.mssv]);
+  return <Modal title="Mã QR điểm danh sinh viên" subtitle={[student.name,student.mssv,student.group].join(" · ")} onClose={onClose}>
+    <div className="modal-body">
+      <div className="sample-qr">{img?<img src={img} alt={"QR chứa MSSV "+student.mssv}/>:<QrCode size={70}/>}</div>
+      <p className="qr-id">MSSV <strong>{student.mssv}</strong></p>
+      <FormError error={error}/>
+    </div>
+    <div className="modal-footer"><button className="btn" onClick={onClose}>Đóng</button>{img&&<a href={img} className="btn primary" download={"QR-"+student.mssv+".png"}><Download/>Tải ảnh QR</a>}</div>
+  </Modal>;
 }
+
 export function ManualEntry({onRead,onClose}:{onRead:(raw:string)=>Promise<void>;onClose:()=>void}) {
   const [value,setValue]=useState(""),[busy,setBusy]=useState(false);
-  return <Modal title="Nhập mã điểm danh" subtitle="Dùng MSSV hoặc dán nội dung đọc được từ mã QR." onClose={()=>{if(!busy)onClose();}}><form onSubmit={async e=>{e.preventDefault();if(!value.trim()||busy)return;setBusy(true);try{await onRead(value.trim());onClose();}finally{setBusy(false);}}}><div className="modal-body"><label className="field">MSSV hoặc nội dung QR<input required autoFocus placeholder="VD: 20260001" maxLength={4096} value={value} onChange={e=>setValue(e.target.value)}/></label></div><Footer busy={busy} action="Ghi nhận điểm danh" onClose={onClose}/></form></Modal>;
+  return <Modal title="Nhập mã điểm danh" subtitle="Nhập MSSV hoặc dán nội dung đọc được từ mã QR." onClose={()=>{if(!busy)onClose();}}><form onSubmit={async e=>{e.preventDefault();if(!value.trim()||busy)return;setBusy(true);try{await onRead(value.trim());onClose();}finally{setBusy(false);}}}><div className="modal-body"><label className="field">MSSV hoặc nội dung QR<input required autoFocus placeholder="VD: 20260001" maxLength={4096} value={value} onChange={e=>setValue(e.target.value)}/></label></div><Footer busy={busy} action="Ghi nhận điểm danh" onClose={onClose}/></form></Modal>;
 }

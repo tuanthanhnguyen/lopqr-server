@@ -19,12 +19,15 @@ export type RoomScheduleItem = {
 export type CameraRoom = {
   id: string;
   label: string;
+  ownerUsername: string | null;
+  canDelete: boolean;
   issuedAt: number | null;
   revision: number;
   lastSeenAt: number | null;
   lastCleanAt: number | null;
   pendingCount: number | null;
   reviewCount: number | null;
+  totalSessions: number;
   sessionId: string | null;
   schedule: RoomScheduleItem[];
 };
@@ -135,21 +138,26 @@ export async function recordDeviceTelemetry(
   }
 }
 
-export async function cameraRooms(db: D1Database, owner: string, now = Date.now()) {
+export async function cameraRooms(db: D1Database, owner: string, now = Date.now(), isAdmin = false) {
   const roomRows = (await db.prepare(
-    'SELECT r.id,r.label,r.token_issued AS "issuedAt",r.revision,' +
+    'SELECT r.id,r.label,r.owner,a.username AS "ownerUsername",r.token_issued AS "issuedAt",r.revision,' +
     'r.last_seen_at AS "lastSeenAt",r.last_clean_at AS "lastCleanAt",' +
-    'r.pending_count AS "pendingCount",r.review_count AS "reviewCount" ' +
-    "FROM camera_rooms r ORDER BY LOWER(r.label),r.id"
+    'r.pending_count AS "pendingCount",r.review_count AS "reviewCount",' +
+    '(SELECT COUNT(*) FROM sessions s WHERE s.room_id=r.id) AS "totalSessions" ' +
+    "FROM camera_rooms r LEFT JOIN instructor_accounts a ON a.owner=r.owner " +
+    "ORDER BY LOWER(r.label),r.id"
   ).all<{
     id: string;
     label: string;
+    owner: string;
+    ownerUsername: string | null;
     issuedAt: number | null;
     revision: number;
     lastSeenAt: number | null;
     lastCleanAt: number | null;
     pendingCount: number | null;
     reviewCount: number | null;
+    totalSessions: number;
   }>()).results;
 
   const scheduleRows = (await db.prepare(
@@ -190,7 +198,17 @@ export async function cameraRooms(db: D1Database, owner: string, now = Date.now(
     const schedule = byRoom.get(r.id) ?? [];
     const current = schedule.find(s => s.starts <= now) ?? schedule[0] ?? null;
     return {
-      ...r,
+      id: r.id,
+      label: r.label,
+      ownerUsername: r.ownerUsername,
+      canDelete: isAdmin || r.owner === owner,
+      issuedAt: r.issuedAt,
+      revision: r.revision,
+      lastSeenAt: r.lastSeenAt,
+      lastCleanAt: r.lastCleanAt,
+      pendingCount: r.pendingCount,
+      reviewCount: r.reviewCount,
+      totalSessions: r.totalSessions,
       sessionId: current?.id ?? null,
       schedule,
     };
@@ -198,7 +216,19 @@ export async function cameraRooms(db: D1Database, owner: string, now = Date.now(
   return { rooms };
 }
 
-export async function changeCameraRoom(db: D1Database, owner: string, body: Input, now: number) {
+export async function deleteRoomData(db: D1Database, roomId: string) {
+  const row = await db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE room_id=?").bind(roomId).first<{ n: number }>();
+  const detachedSessions = row?.n ?? 0;
+  await db.batch([
+    db.prepare("UPDATE sessions SET room_id=NULL WHERE room_id=?").bind(roomId),
+    db.prepare("DELETE FROM camera_room_sessions WHERE room_id=?").bind(roomId),
+    db.prepare("DELETE FROM camera_scan_events WHERE room_id=?").bind(roomId),
+    db.prepare("DELETE FROM camera_rooms WHERE id=?").bind(roomId),
+  ]);
+  return { deleted: roomId, detachedSessions };
+}
+
+export async function changeCameraRoom(db: D1Database, owner: string, body: Input, now: number, isAdmin = false) {
   if (body.action === "create") {
     const label = typeof body.label === "string" ? body.label.trim() : "";
     if (!label || label.length > 80) throw new RequestIssue("Nhập tên phòng dài từ 1–80 ký tự.");
@@ -210,8 +240,33 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
   }
 
   const id = typeof body.roomId === "string" ? body.roomId : "";
-  if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=?").bind(id).first()) {
+  const existing = await db.prepare("SELECT id,owner,label FROM camera_rooms WHERE id=?").bind(id).first<{ id: string; owner: string; label: string }>();
+  if (!existing) {
     throw new RequestIssue("Không tìm thấy phòng học.", 404);
+  }
+
+  if (body.action === "rename") {
+    if (!isAdmin && existing.owner !== owner) {
+      throw new RequestIssue("Chỉ người tạo phòng hoặc quản trị viên mới có thể đổi tên phòng này.", 403);
+    }
+    const label = typeof body.label === "string" ? body.label.trim() : "";
+    if (!label || label.length > 80) throw new RequestIssue("Nhập tên phòng dài từ 1–80 ký tự.");
+    try {
+      await db.prepare("UPDATE camera_rooms SET label=? WHERE id=?").bind(label, id).run();
+    } catch (e) {
+      if (String(e).includes("UNIQUE constraint") || (e as { code?: string })?.code === "23505") {
+        throw new RequestIssue("Tên phòng này đã có.", 409);
+      }
+      throw e;
+    }
+    return { roomId: id };
+  }
+
+  if (body.action === "delete") {
+    if (!isAdmin && existing.owner !== owner) {
+      throw new RequestIssue("Chỉ người tạo phòng hoặc quản trị viên mới có thể xóa phòng này.", 403);
+    }
+    return deleteRoomData(db, id);
   }
 
   if (body.action === "assign") {

@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node portable/server.mjs",
     "build": "node portable/build.mjs",
-    "test": "node --test portable/accounts.test.mjs portable/camera.test.mjs"
+    "test": "node --test portable/accounts.test.mjs portable/camera.test.mjs portable/admin.test.mjs"
   },
   "dependencies": {
     "lucide-react": "1.31.0",
