@@ -1,3 +1,9 @@
+import { CAMERA_STALE_MS } from "./attendance-types";
+import type { CameraSyncInfo } from "./attendance-types";
+
+export { CAMERA_STALE_MS };
+export type { CameraSyncInfo };
+
 const zone = "Asia/Ho_Chi_Minh";
 const clock = new Intl.DateTimeFormat("vi-VN", { timeZone: zone, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const day = new Intl.DateTimeFormat("vi-VN", { timeZone: zone, day: "2-digit", month: "2-digit", year: "numeric" });
@@ -14,6 +20,49 @@ export function phase(s: { closed: number | null; closesAt?: number | null; star
   const end = effectiveClose(s);
   if (end !== null && now >= end) return "closed";
   return now < s.starts ? "scheduled" : "open";
+}
+
+export type CameraRoomSyncFields = {
+  issuedAt: number | null;
+  lastSeenAt: number | null;
+  lastCleanAt: number | null;
+  pendingCount: number | null;
+  reviewCount: number | null;
+};
+
+export function computeCameraSync(
+  room: CameraRoomSyncFields | null,
+  session: { starts: number; closed: number | null; closesAt?: number | null },
+  now: number
+): CameraSyncInfo | null {
+  if (!room) return null;
+  const p = phase(session, now);
+  const end = effectiveClose(session);
+  const base = {
+    lastSeenAt: room.lastSeenAt,
+    lastCleanAt: room.lastCleanAt,
+    pendingCount: room.pendingCount,
+    reviewCount: room.reviewCount,
+  };
+  if (room.issuedAt == null) {
+    return { state: "unpaired", ...base, flagged: p !== "scheduled" };
+  }
+  if ((room.pendingCount ?? 0) > 0) {
+    return { state: "pending", ...base, flagged: true };
+  }
+  if ((room.reviewCount ?? 0) > 0) {
+    return { state: "review", ...base, flagged: true };
+  }
+  if (p === "closed") {
+    const clean = room.lastCleanAt !== null && end !== null && room.lastCleanAt >= end;
+    return { state: clean ? "clean" : "stale", ...base, flagged: !clean };
+  }
+  if (p === "open") {
+    const clean = room.lastCleanAt !== null && (now - room.lastCleanAt) <= CAMERA_STALE_MS;
+    return { state: clean ? "clean" : "stale", ...base, flagged: !clean };
+  }
+  const clean = room.lastCleanAt !== null && (now - room.lastCleanAt) <= CAMERA_STALE_MS;
+  return { state: clean ? "clean" : "stale", ...base, flagged: false };
 }
 
 export function preciseTime(n: number | null) { return n==null ? "—" : time(n,true)+"."+String(n%1000).padStart(3,"0"); }

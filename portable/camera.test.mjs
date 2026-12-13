@@ -10,8 +10,8 @@ const attendance = "/api/attendance";
 
 function client(db) {
   let cookie = "";
-  return async (path, body, token) => {
-    const headers = new Headers();
+  return async (path, body, token, extraHeaders) => {
+    const headers = new Headers(extraHeaders);
     if (cookie) headers.set("Cookie", cookie);
     if (token) headers.set("Authorization", "Bearer " + token);
     if (body) headers.set("Content-Type", "application/json");
@@ -110,7 +110,13 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     // Pin the threshold to an earlier time so equality at the boundary can be tested without timers.
     db.prepare("UPDATE sessions SET late=? WHERE id=?").bind(scan.scanned_at_ms, sessionId).run();
     await new Promise(resolve => setTimeout(resolve, 5));
-    await success(teacher(attendance, { action: "close", sessionId }));
+    // Closing without clean telemetry must be blocked unless forced; once camera reports clean, close succeeds.
+    const unconfirmedClose = await teacher(attendance, { action: "close", sessionId });
+    assert.equal(unconfirmedClose.status, 409);
+    assert.equal(unconfirmedClose.body.code, "cache_not_clean");
+    await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "0" }));
+    const closedResult = await success(teacher(attendance, { action: "close", sessionId }));
+    assert.equal(closedResult.cacheFlagged, false);
     const closed = db.prepare("SELECT closed FROM sessions WHERE id=?").bind(sessionId).first().closed;
     assert.equal((await success(esp(devices + "/session", null, token))).session, null);
     const queued = { ...scan, event_id: crypto.randomUUID(), mssv: "00125" };
@@ -253,6 +259,135 @@ test("room-schedule scans without session_id, overlapping check-in windows, and 
     assert.equal(offlineOk.course_code, "ET4040");
     assert.equal(offlineOk.outcome, "recorded");
     assert.equal(offlineOk.status, "late");
+  } finally {
+    db.close();
+  }
+});
+
+test("batch flush, camera cache telemetry, session-close cache guard, and automatic flag clearing", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    const teacherA = client(db);
+    const teacherB = client(db);
+    const esp = client(db);
+    const password = "sample test phrase for batch cache sync";
+    await success(teacherA("/api/account", { action: "register", username: "batch.a", password }));
+    await success(teacherB("/api/account", { action: "register", username: "batch.b", password }));
+
+    const { roomId } = await success(teacherA(admin, { action: "create", label: "D9-205" }));
+    const { token } = await success(teacherA(admin, { action: "issue", roomId, revision: 0 }));
+
+    const now = Date.now();
+    const classA = await success(teacherA(attendance, {
+      action: "create",
+      code: "MI3010",
+      students: [
+        { mssv: "S001", name: "Student 1", group: "ET1" },
+        { mssv: "S002", name: "Student 2", group: "ET1" },
+      ],
+      hours: { starts: now - 600000, late: now + 300000, closesAt: now + 600000, roomId },
+    }));
+    const classB = await success(teacherB(attendance, {
+      action: "create",
+      code: "IT4010",
+      students: [{ mssv: "S003", name: "Student 3", group: "IT1" }],
+      hours: { starts: now - 60000, late: now + 300000, closesAt: now + 600000, roomId },
+    }));
+
+    // Empty or oversized batches must be rejected with 400 invalid_batch.
+    const emptyBatch = await esp(devices + "/scans/batch", { scans: [] }, token);
+    assert.equal(emptyBatch.status, 400);
+    assert.equal(emptyBatch.body.code, "invalid_batch");
+    const bigBatch = await esp(devices + "/scans/batch", { scans: Array.from({ length: 21 }, () => ({})) }, token);
+    assert.equal(bigBatch.status, 400);
+    assert.equal(bigBatch.body.code, "invalid_batch");
+
+    // Mixed batch: valid Class A, valid overlapping Class B, unenrolled, malformed, and idempotent replay.
+    const ev1 = crypto.randomUUID();
+    const ev2 = crypto.randomUUID();
+    const ev3 = crypto.randomUUID();
+    const batch1 = await success(esp(devices + "/scans/batch", {
+      scans: [
+        { event_id: ev1, mssv: "S001", scanned_at_ms: now - 10000 },
+        { event_id: ev2, mssv: "S003", scanned_at_ms: now - 5000 },
+        { event_id: ev3, mssv: "99999", scanned_at_ms: now - 4000 },
+        { event_id: "not-a-uuid", mssv: 123, scanned_at_ms: now },
+        { event_id: ev1, mssv: "S001", scanned_at_ms: now - 10000 },
+      ],
+      pending_after: 2,
+      review_count: 1,
+    }, token));
+
+    assert.equal(batch1.results.length, 5);
+    assert.equal(batch1.results[0].http_status, 200);
+    assert.equal(batch1.results[0].outcome, "recorded");
+    assert.equal(batch1.results[0].course_code, "MI3010");
+    assert.equal(batch1.results[0].session_id, classA.sessionId);
+
+    assert.equal(batch1.results[1].http_status, 200);
+    assert.equal(batch1.results[1].outcome, "recorded");
+    assert.equal(batch1.results[1].course_code, "IT4010");
+    assert.equal(batch1.results[1].session_id, classB.sessionId);
+
+    assert.equal(batch1.results[2].http_status, 422);
+    assert.equal(batch1.results[2].code, "student_not_enrolled");
+
+    assert.equal(batch1.results[3].http_status, 400);
+    assert.equal(batch1.results[3].code, "invalid_scan");
+
+    assert.deepEqual(batch1.results[4], batch1.results[0]);
+
+    // Camera telemetry is reflected on GET /api/cameras and snapshot cameraSync.
+    const roomsRes = await success(teacherA(admin));
+    const room = roomsRes.rooms.find(r => r.id === roomId);
+    assert.equal(room.pendingCount, 2);
+    assert.equal(room.reviewCount, 1);
+    assert.ok(room.lastSeenAt > 0);
+    assert.equal(room.lastCleanAt, null);
+
+    const beforeCloseSnap = await success(teacherA(attendance + "?session=" + classA.sessionId));
+    const sessBeforeClose = beforeCloseSnap.sessions.find(s => s.id === classA.sessionId);
+    assert.equal(sessBeforeClose.cameraSync.state, "pending");
+    assert.equal(sessBeforeClose.cameraSync.flagged, true);
+
+    // Unforced close is blocked with 409 cache_not_clean.
+    const blockedClose = await teacherA(attendance, { action: "close", sessionId: classA.sessionId });
+    assert.equal(blockedClose.status, 409);
+    assert.equal(blockedClose.body.code, "cache_not_clean");
+    assert.equal(blockedClose.body.cameraSync.state, "pending");
+
+    // Forced close succeeds and flags the session.
+    const forcedClose = await success(teacherA(attendance, { action: "close", sessionId: classA.sessionId, force: true }));
+    assert.equal(forcedClose.cacheFlagged, true);
+    assert.equal(forcedClose.cameraSync.state, "pending");
+    const closedSnap = await success(teacherA(attendance + "?session=" + classA.sessionId));
+    const sessClosed = closedSnap.sessions.find(s => s.id === classA.sessionId);
+    assert.equal(sessClosed.closeCacheFlagged, true);
+    assert.equal(sessClosed.cameraSync.flagged, true);
+
+    // Camera later flushes buffered pre-close scan S002 with pending_after=0, review_count=1.
+    const batch2 = await success(esp(devices + "/scans/batch", {
+      scans: [{ event_id: crypto.randomUUID(), mssv: "S002", scanned_at_ms: now - 3000 }],
+      pending_after: 0,
+      review_count: 1,
+    }, token));
+    assert.equal(batch2.results[0].http_status, 200);
+    assert.equal(batch2.results[0].outcome, "recorded");
+    assert.equal(batch2.results[0].session_id, classA.sessionId);
+
+    const reviewSnap = await success(teacherA(attendance + "?session=" + classA.sessionId));
+    assert.equal(reviewSnap.sessions.find(s => s.id === classA.sessionId).cameraSync.state, "review");
+    assert.equal(reviewSnap.sessions.find(s => s.id === classA.sessionId).cameraSync.flagged, true);
+
+    // Once review queue is cleared and camera reports clean after close, flag clears automatically!
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "0" }));
+
+    const cleanSnap = await success(teacherA(attendance + "?session=" + classA.sessionId));
+    const cleanSess = cleanSnap.sessions.find(s => s.id === classA.sessionId);
+    assert.equal(cleanSess.cameraSync.state, "clean");
+    assert.equal(cleanSess.cameraSync.flagged, false);
+    assert.equal(cleanSnap.members.find(m => m.mssv === "S002").status, "ontime");
   } finally {
     db.close();
   }

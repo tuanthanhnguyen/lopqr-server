@@ -1,7 +1,7 @@
 "use client";
 import { useEffect,useMemo,useState } from "react";
 import { CalendarDays, ChevronLeft, ChevronRight, Check, Download, FileClock, FileSpreadsheet, FolderOpen, ListFilter, ListChecks, Pencil, Plus, Search, Trash2, Upload, UsersRound } from "lucide-react";
-import { AttBadge,Avatar,LiveBadge } from "./ui";
+import { AttBadge,Avatar,LiveBadge,SyncBadge } from "./ui";
 import { folded } from "../../lib/roster";
 import { date,effectiveClose,phase,time,preciseTime } from "../../lib/clock";
 import type { Course,Member,Session,Snapshot } from "../../lib/attendance-types";
@@ -39,6 +39,7 @@ export function HistoryView({data,now,onSelect,onEdit,onDelete}:{data:Snapshot;n
     <div className="table-scroll"><table className="history-table"><thead><tr><th>Lớp học</th><th>Phòng học</th><th>Ngày học</th><th>Mở · Muộn · Đóng</th><th>Đã ghi nhận</th><th>Trạng thái</th><th></th></tr></thead><tbody>{sessions.map(s=>{
       const c=data.courses.find(item=>item.id===s.courseId);
       const endAt=effectiveClose(s);
-      return <tr key={s.id}><td><strong>{c?.code||"—"}</strong>{!!c?.sample&&<small className="muted"> · Mẫu</small>}</td><td>{s.roomLabel?<span className="room-tag">{s.roomLabel}</span>:<span className="muted">Webcam</span>}</td><td>{date(s.starts)}</td><td className="number-cell">{time(s.starts)} · <span className="late-cell">{time(s.late)}</span> · {endAt!==null?time(endAt):"Thủ công"}</td><td>{s.present} / {s.size}</td><td><LiveBadge session={s} now={now}/></td><td><div className="row-actions"><button className="text-btn" onClick={()=>onSelect(s)}>Xem buổi</button>{s.closed===null&&<button className="icon-btn" title="Chỉnh sửa buổi học" aria-label="Chỉnh sửa buổi học" onClick={()=>onEdit(s)}><Pencil size={15}/></button>}<button className="icon-btn danger-icon" title="Xóa buổi học" aria-label="Xóa buổi học" onClick={()=>onDelete(s)}><Trash2 size={15}/></button></div></td></tr>;
+      const showSync=Boolean(s.cameraSync&&(s.cameraSync.flagged||(phase(s,now)==="closed"&&s.cameraSync.state==="clean")));
+      return <tr key={s.id}><td><strong>{c?.code||"—"}</strong>{!!c?.sample&&<small className="muted"> · Mẫu</small>}</td><td>{s.roomLabel?<span className="room-tag">{s.roomLabel}</span>:<span className="muted">Webcam</span>}</td><td>{date(s.starts)}</td><td className="number-cell">{time(s.starts)} · <span className="late-cell">{time(s.late)}</span> · {endAt!==null?time(endAt):"Thủ công"}</td><td>{s.present} / {s.size}</td><td><div className="status-badges"><LiveBadge session={s} now={now}/>{showSync&&<SyncBadge sync={s.cameraSync}/>}</div></td><td><div className="row-actions"><button className="text-btn" onClick={()=>onSelect(s)}>Xem buổi</button>{s.closed===null&&<button className="icon-btn" title="Chỉnh sửa buổi học" aria-label="Chỉnh sửa buổi học" onClick={()=>onEdit(s)}><Pencil size={15}/></button>}<button className="icon-btn danger-icon" title="Xóa buổi học" aria-label="Xóa buổi học" onClick={()=>onDelete(s)}><Trash2 size={15}/></button></div></td></tr>;
     })}</tbody></table></div>{!sessions.length&&<div className="empty"><CalendarDays/><strong>Chưa có buổi điểm danh</strong></div>}</section>;
 }

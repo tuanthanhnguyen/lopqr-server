@@ -19,6 +19,15 @@ Enter setup mode through a deliberate local action, such as a long press. Scan t
 
 The instructor can rename the top-level `lopqr` key and add sibling metadata. If the firmware supports renamed keys, accept exactly one top-level object with the four fields above and `v: 1`. Allow JSON Unicode escapes and up to 500 bytes of input. Restrict `base_url` to the expected HTTPS origin and `/api/v1/device` path, or the origin deliberately configured for a self-hosted deployment. Verify the TLS certificate and hostname and disable redirects. Call `GET /session` with the new token and match `room.id` against the provisioned `room_id` before saving the configuration. Keep credentials in protected persistent storage and out of firmware source, logs, URLs, and normal student-scanning mode. Replacing a token invalidates the previous token immediately.
 
+## Cache telemetry headers
+
+Every authenticated device request (`GET /session`, `POST /scans`, `POST /scans/batch`) may include two optional integer headers so the server tracks whether the camera's local flash cache is clean:
+
+- `X-Device-Queue`: number of queued scans still pending upload on the device (`>= 0`).
+- `X-Device-Review`: number of quarantined scans in the device's review queue (`>= 0`).
+
+`GET /session` also accepts optional query parameters `?q=<pending>&r=<review>` as a fallback, and `POST /scans/batch` accepts `pending_after` and `review_count` in its JSON body (taking precedence over headers). Whenever both effective counts equal `0`, the server records `last_clean_at = now`. Before closing a room-attached session, the web dashboard verifies that the room camera recently confirmed a clean cache (or warns the instructor and flags the session until the camera reconnects and confirms clean).
+
 ## Read room status and clock
 
 Send `GET {base_url}/session` with `Authorization: Bearer <token>`. No instructor login or cookies are required.
@@ -40,9 +49,9 @@ Send `GET {base_url}/session` with `Authorization: Bearer <token>`. No instructo
 }
 ```
 
-Query on startup and reconnect, and periodically (e.g., every 60 seconds) to keep the UTC clock synchronized against `server_time_ms` and display diagnostic status. `mode` is `"room_schedule"`, indicating that the firmware does **not** need to lock scans to `session.id`. `session` shows the currently open session (or next upcoming scheduled session, or `null`) and includes `closes_at_ms` when auto-close is configured. All timestamps use UTC Unix milliseconds as 64-bit integers. The server caps timestamps up to 2 seconds ahead at the receipt time and rejects larger clock offsets.
+Query on startup and reconnect, and periodically (e.g., every 60 seconds) to keep the UTC clock synchronized against `server_time_ms`, report `X-Device-Queue`/`X-Device-Review` telemetry, and display diagnostic status. `mode` is `"room_schedule"`, indicating that the firmware does **not** need to lock scans to `session.id`. `session` shows the currently open session (or next upcoming scheduled session, or `null`) and includes `closes_at_ms` when auto-close is configured. All timestamps use UTC Unix milliseconds as 64-bit integers. The server caps timestamps up to 2 seconds ahead at the receipt time and rejects larger clock offsets.
 
-## Report a scan
+## Report a single scan
 
 Send `POST {base_url}/scans` with `Authorization: Bearer <token>` and `Content-Type: application/json`. Body limit is 2,048 bytes.
 
@@ -77,15 +86,55 @@ A successful request returns HTTP 200:
 
 `status` is `ontime` or `late`. The late threshold is inclusive. `outcome` is `recorded` for the event that writes the attendance row and `already_recorded` if that student already has a row for the matched session. In both cases `attendance_scanned_at_ms` and `received_at_ms` describe the stored attendance row, and `course_code` identifies the matched course. `scanned_at_ms` echoes the event time. Repeating an acknowledged event returns its original receipt and preserves the attendance row. This works even if the session has closed.
 
+## Batch queue flush
+
+To drain buffered scans efficiently over HTTPS, send `POST {base_url}/scans/batch` with `Authorization: Bearer <token>` and `Content-Type: application/json`. Body limit is 16,384 bytes and accepts 1–20 scan objects:
+
+```json
+{
+  "scans": [
+    {
+      "event_id": "5ae5d94a-025e-46b9-8607-8dd04f3c5f34",
+      "mssv": "00123456",
+      "scanned_at_ms": 1796255130123
+    }
+  ],
+  "pending_after": 0,
+  "review_count": 0
+}
+```
+
+Each scan in `scans` is processed independently in order with full idempotency; a single rejected scan does not block valid items in the same batch. A `401 invalid_token` error aborts the entire batch immediately. Otherwise, the response is HTTP 200:
+
+```json
+{
+  "server_time_ms": 1796255131000,
+  "results": [
+    {
+      "event_id": "5ae5d94a-025e-46b9-8607-8dd04f3c5f34",
+      "http_status": 200,
+      "outcome": "recorded",
+      "status": "ontime",
+      "session_id": "<matched session ID>",
+      "course_code": "MI1041",
+      "attendance_scanned_at_ms": 1796255130123,
+      "received_at_ms": 1796255131000
+    }
+  ]
+}
+```
+
+Rejected items appear in `results` with `{ "event_id", "http_status", "code", "error" }`.
+
 ## Offline queue and response handling
 
-Persist the event (`event_id`, `mssv`, `scanned_at_ms`) in flash before acknowledging it as queued. Once provisioned with a reliable UTC clock, the camera can capture and queue scans even while offline without needing to know which class is running. On reconnect, upload queued events oldest first. The server accepts delayed scans for up to 24 hours if their scan times fall from a scheduled session's opening time (inclusive) to its effective closing time (`min(closed, closes_at)`, exclusive).
+Persist the event (`event_id`, `mssv`, `scanned_at_ms`) in flash before acknowledging it as queued. Once provisioned with a reliable UTC clock, the camera can capture and queue scans even while offline without needing to know which class is running. On reconnect, upload queued events oldest first (in batches via `POST /scans/batch` or individually via `POST /scans`). The server accepts delayed scans for up to 24 hours if their scan times fall from a scheduled session's opening time (inclusive) to its effective closing time (`min(closed, closes_at)`, exclusive).
 
 | HTTP / JSON code | Firmware behavior |
 | --- | --- |
 | 200 / `recorded`, `already_recorded` (in `outcome`) | Remove the event from the queue and show the returned attendance status and `course_code`. |
 | 401 / `invalid_token` | Keep the queue, stop sending with that token, and request a new setup QR for the same room. |
-| 400, 403, 413, 415 / `invalid_body` or 400 / `invalid_scan` | Flag a firmware or configuration error for review. |
+| 400, 403, 413, 415 / `invalid_body` or 400 / `invalid_scan`, `invalid_batch` | Flag a firmware or configuration error for review. |
 | 404 / `wrong_session` | (Legacy `session_id` mode only) Set aside the event and refresh the session for new scans. |
 | 409 / `no_active_session` | Set aside the event and report that no scheduled class was open in this room at that timestamp. |
 | 409 / `outside_session` | (Legacy `session_id` mode only) Set aside the event and show that the session did not accept that timestamp. |

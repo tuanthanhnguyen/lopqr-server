@@ -21,8 +21,17 @@ export type CameraRoom = {
   label: string;
   issuedAt: number | null;
   revision: number;
+  lastSeenAt: number | null;
+  lastCleanAt: number | null;
+  pendingCount: number | null;
+  reviewCount: number | null;
   sessionId: string | null;
   schedule: RoomScheduleItem[];
+};
+
+export type DeviceTelemetry = {
+  pendingCount: number | null;
+  reviewCount: number | null;
 };
 
 type RoomSessionRow = {
@@ -49,6 +58,23 @@ type Receipt = {
   attendance_scanned_at_ms: number;
   received_at_ms: number;
 };
+type BatchResultItem =
+  | {
+      event_id: string;
+      http_status: 200;
+      outcome: "recorded" | "already_recorded";
+      status: "ontime" | "late";
+      session_id: string;
+      course_code: string | null;
+      attendance_scanned_at_ms: number;
+      received_at_ms: number;
+    }
+  | {
+      event_id: string;
+      http_status: number;
+      code: string;
+      error: string;
+    };
 type Access = { id: string; hash: string };
 type Input = Record<string, unknown>;
 
@@ -61,10 +87,70 @@ export function deviceIssue(code: string, status: number, message: string) {
   return new RequestIssue(message, status, { code });
 }
 
+function parseNonNegInt(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 && raw <= 1000000 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d{1,7}$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n >= 0 && n <= 1000000 ? n : null;
+  }
+  return null;
+}
+
+export function parseTelemetryHeaders(req: Request, url?: URL): DeviceTelemetry {
+  const hPending = parseNonNegInt(req.headers.get("X-Device-Queue"));
+  const hReview = parseNonNegInt(req.headers.get("X-Device-Review"));
+  const qPending = url ? parseNonNegInt(url.searchParams.get("q")) : null;
+  const qReview = url ? parseNonNegInt(url.searchParams.get("r")) : null;
+  return {
+    pendingCount: hPending ?? qPending,
+    reviewCount: hReview ?? qReview,
+  };
+}
+
+export async function recordDeviceTelemetry(
+  db: D1Database,
+  roomId: string,
+  received: number,
+  pendingCount: number | null,
+  reviewCount: number | null
+) {
+  const current = await db.prepare(
+    'SELECT pending_count AS "pendingCount",review_count AS "reviewCount" FROM camera_rooms WHERE id=?'
+  ).bind(roomId).first<{ pendingCount: number | null; reviewCount: number | null }>();
+  if (!current) return;
+  const nextPending = pendingCount !== null ? pendingCount : current.pendingCount;
+  const nextReview = reviewCount !== null ? reviewCount : current.reviewCount;
+  if (nextPending === 0 && nextReview === 0) {
+    await db.prepare(
+      "UPDATE camera_rooms SET last_seen_at=?,pending_count=?,review_count=?,last_clean_at=? WHERE id=?"
+    ).bind(received, nextPending, nextReview, received, roomId).run();
+  } else {
+    await db.prepare(
+      "UPDATE camera_rooms SET last_seen_at=?,pending_count=?,review_count=? WHERE id=?"
+    ).bind(received, nextPending, nextReview, roomId).run();
+  }
+}
+
 export async function cameraRooms(db: D1Database, owner: string, now = Date.now()) {
   const roomRows = (await db.prepare(
-    'SELECT r.id,r.label,r.token_issued AS "issuedAt",r.revision FROM camera_rooms r ORDER BY LOWER(r.label),r.id'
-  ).all<{ id: string; label: string; issuedAt: number | null; revision: number }>()).results;
+    'SELECT r.id,r.label,r.token_issued AS "issuedAt",r.revision,' +
+    'r.last_seen_at AS "lastSeenAt",r.last_clean_at AS "lastCleanAt",' +
+    'r.pending_count AS "pendingCount",r.review_count AS "reviewCount" ' +
+    "FROM camera_rooms r ORDER BY LOWER(r.label),r.id"
+  ).all<{
+    id: string;
+    label: string;
+    issuedAt: number | null;
+    revision: number;
+    lastSeenAt: number | null;
+    lastCleanAt: number | null;
+    pendingCount: number | null;
+    reviewCount: number | null;
+  }>()).results;
 
   const scheduleRows = (await db.prepare(
     'SELECT s.id,s.room_id AS "roomId",c.code AS "courseCode",c.title AS "courseTitle",' +
@@ -370,4 +456,67 @@ export async function deviceScan(db: D1Database, access: Access, body: Input, re
   if (!member) throw deviceIssue("student_not_enrolled", 422, "The MSSV is not enrolled in this session.");
   if (insert.meta.changes) throw new Error("Device receipt missing after insertion");
   throw deviceIssue("outside_session", 409, "The scan timestamp is outside the classroom session.");
+}
+
+export async function deviceScanBatch(
+  db: D1Database,
+  access: Access,
+  body: Input,
+  received: number,
+  headerTelemetry?: DeviceTelemetry
+) {
+  const scans = body.scans;
+  if (!Array.isArray(scans) || scans.length < 1 || scans.length > 20) {
+    throw deviceIssue("invalid_batch", 400, "Provide a scans array containing between 1 and 20 items.");
+  }
+
+  const results: BatchResultItem[] = [];
+  for (const item of scans) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      results.push({
+        event_id: "",
+        http_status: 400,
+        code: "invalid_scan",
+        error: "Provide a UUIDv4 event_id, MSSV string, Unix timestamp in milliseconds, and optional session_id.",
+      });
+      continue;
+    }
+    const record = item as Input;
+    try {
+      const receipt = await deviceScan(db, access, record, received);
+      results.push({
+        event_id: receipt.event_id,
+        http_status: 200,
+        outcome: receipt.outcome,
+        status: receipt.status,
+        session_id: receipt.session_id,
+        course_code: receipt.course_code,
+        attendance_scanned_at_ms: receipt.attendance_scanned_at_ms,
+        received_at_ms: receipt.received_at_ms,
+      });
+    } catch (err) {
+      if (err instanceof RequestIssue) {
+        if (err.status === 401) throw err;
+        results.push({
+          event_id: typeof record.event_id === "string" ? record.event_id : "",
+          http_status: err.status,
+          code: (err.extra as { code?: string })?.code || "invalid_scan",
+          error: err.message,
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const bodyPending = parseNonNegInt(body.pending_after);
+  const bodyReview = parseNonNegInt(body.review_count);
+  await recordDeviceTelemetry(
+    db,
+    access.id,
+    received,
+    bodyPending ?? headerTelemetry?.pendingCount ?? null,
+    bodyReview ?? headerTelemetry?.reviewCount ?? null
+  );
+  return { server_time_ms: received, results };
 }

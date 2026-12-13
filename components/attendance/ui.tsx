@@ -1,8 +1,8 @@
 "use client";
 import { useEffect, useRef, type ReactNode } from "react";
-import { X, Check, Clock3, Minus, CirclePause, CalendarClock } from "lucide-react";
-import { phase } from "../../lib/clock";
-import type { Member } from "../../lib/attendance-types";
+import { X, Check, Clock3, Minus, CirclePause, CalendarClock, AlertCircle, ShieldCheck } from "lucide-react";
+import { date, phase, time } from "../../lib/clock";
+import type { CameraSyncInfo, Member } from "../../lib/attendance-types";
 
 export function Modal({title,subtitle,children,onClose,wide=false}:{title:string;subtitle?:string;children:ReactNode;onClose:()=>void;wide?:boolean}) {
   const ref=useRef<HTMLDialogElement>(null);
@@ -14,6 +14,31 @@ export function LiveBadge({session,now}:{session:{starts:number;closed:number|nu
   const p=phase(session,now);
   return <span className={"pill phase-"+p}>{p==="open"?<i className="status-dot"/>:p==="scheduled"?<CalendarClock size={13}/>:<CirclePause size={13}/>}
     {p==="open"?"Đang mở":p==="scheduled"?"Chờ mở":"Đã đóng"}</span>;
+}
+export function SyncBadge({sync}:{sync?:CameraSyncInfo|null}) {
+  if(!sync)return null;
+  if(sync.state==="clean") {
+    const tip=sync.lastCleanAt!==null?"Bộ nhớ đệm camera xác nhận sạch lúc "+time(sync.lastCleanAt)+" "+date(sync.lastCleanAt):"Bộ nhớ đệm camera đã đồng bộ sạch";
+    return <span className="pill sync-clean" title={tip}><ShieldCheck size={13}/>Camera sạch</span>;
+  }
+  if(sync.state==="pending") {
+    const n=sync.pendingCount??0;
+    return <span className="pill sync-warn" title={"Camera còn "+n+" lượt quét chưa gửi lên máy chủ"}><Clock3 size={13}/>Chờ gửi ({n})</span>;
+  }
+  if(sync.state==="review") {
+    const n=sync.reviewCount??0;
+    return <span className="pill sync-danger" title={"Camera có "+n+" lượt quét bị lỗi trong hàng đợi kiểm tra"}><AlertCircle size={13}/>Lỗi cache ({n})</span>;
+  }
+  if(sync.state==="stale") {
+    if(!sync.flagged)return null;
+    const tip=sync.lastSeenAt!==null?"Camera chưa xác nhận bộ nhớ đệm sạch (lần kết nối cuối: "+time(sync.lastSeenAt)+" "+date(sync.lastSeenAt)+")":"Camera chưa xác nhận bộ nhớ đệm sạch";
+    return <span className="pill sync-warn" title={tip}><AlertCircle size={13}/>Chưa đồng bộ sạch</span>;
+  }
+  if(sync.state==="unpaired") {
+    if(!sync.flagged)return null;
+    return <span className="pill sync-warn" title="Phòng học chưa được ghép mã truy cập camera"><AlertCircle size={13}/>Chưa ghép camera</span>;
+  }
+  return null;
 }
 export function AttBadge({member,closed=false}:{member:Member;closed?:boolean}) {
   const s=member.status;

@@ -66,7 +66,7 @@ const server = http.createServer(async (req, res) => {
         chunks.push(chunk);
       }
       const options = { method: req.method, headers: new Headers() };
-      for (const name of ["content-type", "origin", "cookie", "sec-fetch-site", "authorization"]) {
+      for (const name of ["content-type", "origin", "cookie", "sec-fetch-site", "authorization", "x-device-queue", "x-device-review"]) {
         const v = req.headers[name];
         if (typeof v === "string") options.headers.set(name, v);
       }

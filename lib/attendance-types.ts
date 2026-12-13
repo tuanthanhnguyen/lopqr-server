@@ -1,3 +1,13 @@
+export const CAMERA_STALE_MS = 180000;
+export type CameraSyncState = "clean" | "pending" | "review" | "stale" | "unpaired";
+export type CameraSyncInfo = {
+  state: CameraSyncState;
+  lastSeenAt: number | null;
+  lastCleanAt: number | null;
+  pendingCount: number | null;
+  reviewCount: number | null;
+  flagged: boolean;
+};
 export type Student = { mssv: string; name: string; group: string };
 export type Member = Student & { scanned: number | null; received: number | null; status: "ontime" | "late" | null };
 export type Course = { id: string; code: string; title: string; sample: number; size: number; created: number };
@@ -13,8 +23,19 @@ export type Session = {
   seriesId: string | null;
   size: number;
   present: number;
+  cameraSync: CameraSyncInfo | null;
+  closeCacheFlagged: boolean;
 };
-export type RoomSummary = { id: string; label: string; issuedAt: number | null; revision: number };
+export type RoomSummary = {
+  id: string;
+  label: string;
+  issuedAt: number | null;
+  revision: number;
+  lastSeenAt: number | null;
+  lastCleanAt: number | null;
+  pendingCount: number | null;
+  reviewCount: number | null;
+};
 export type Snapshot = {
   courses: Course[];
   sessions: Session[];

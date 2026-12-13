@@ -91,6 +91,18 @@ function Pairing({ room, done, close }: { room: CameraRoom; done: () => void; cl
   </Modal>;
 }
 
+function roomCacheStatus(room: CameraRoom) {
+  if (room.issuedAt === null) return { tone: "sync-warn", label: "Chưa cấp mã" };
+  const pending = room.pendingCount ?? 0;
+  const review = room.reviewCount ?? 0;
+  if (pending > 0 && review > 0) return { tone: "sync-danger", label: "Còn " + pending + " chờ gửi · " + review + " lượt lỗi" };
+  if (review > 0) return { tone: "sync-danger", label: "Có " + review + " lượt lỗi" };
+  if (pending > 0) return { tone: "sync-warn", label: "Còn " + pending + " lượt chờ gửi" };
+  if (room.lastSeenAt === null) return { tone: "phase-closed", label: "Chưa kết nối" };
+  if (room.pendingCount === 0 && room.reviewCount === 0) return { tone: "sync-clean", label: "Sạch" };
+  return { tone: "phase-closed", label: "Chưa báo cáo cache" };
+}
+
 export default function CameraDevices({ data, now, onExpired, onRoomsChange }: { data: Snapshot; now: number; onExpired: () => void; onRoomsChange?: () => void }) {
   const [rooms, setRooms] = useState<CameraRoom[] | null>(null);
   const [selected, setSelected] = useState("");
@@ -109,7 +121,8 @@ export default function CameraDevices({ data, now, onExpired, onRoomsChange }: {
     }
   }, [onExpired]);
   const scheduleKey = data.sessions.map(s => [s.id, s.roomId || "", s.starts, s.closesAt ?? "", s.closed ?? ""].join(":")).sort().join(",");
-  useEffect(() => { void refresh(); }, [refresh, scheduleKey]);
+  const telemetryKey = data.rooms.map(r => [r.id, r.lastSeenAt ?? "", r.lastCleanAt ?? "", r.pendingCount ?? "", r.reviewCount ?? ""].join(":")).join("|");
+  useEffect(() => { void refresh(); }, [refresh, scheduleKey, telemetryKey]);
 
   const room = rooms?.find(item => item.id === selected) ?? rooms?.[0];
   const schedule = room?.schedule ?? [];
@@ -163,6 +176,14 @@ export default function CameraDevices({ data, now, onExpired, onRoomsChange }: {
           <button className="btn primary" disabled={busy} onClick={() => setDialog("pair")}><KeyRound />{room.issuedAt === null ? "Cấp mã truy cập" : "Thay mã truy cập"}</button>
           {room.issuedAt !== null && <button className="btn danger" disabled={busy} onClick={() => { setError(""); setDialog("revoke"); }}>Thu hồi mã</button>}
         </div>
+        {(() => {
+          const cache = roomCacheStatus(room);
+          return <div className="camera-telemetry">
+            <div className="camera-telemetry-row"><strong>Trạng thái bộ nhớ đệm</strong><span className={"pill " + cache.tone}>{cache.label}</span></div>
+            <div className="camera-telemetry-row"><strong>Đồng bộ gần nhất</strong><span>{room.lastSeenAt !== null ? date(room.lastSeenAt) + " " + time(room.lastSeenAt) : "Chưa kết nối"}</span></div>
+            <div className="camera-telemetry-row"><strong>Xác nhận sạch lúc</strong><span>{room.lastCleanAt !== null ? date(room.lastCleanAt) + " " + time(room.lastCleanAt) : "Chưa có"}</span></div>
+          </div>;
+        })()}
         <div className="room-schedule">
           <div className="room-schedule-head">
             <span><CalendarClock size={16} /> Lịch học sắp tới tại phòng {room.label}</span>

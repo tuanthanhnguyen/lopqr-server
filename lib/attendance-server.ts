@@ -1,5 +1,6 @@
-import type { Course, Session, SessionHours, Student, Member, Snapshot, RoomSummary } from "./attendance-types";
-import { effectiveClose, phase } from "./clock";
+import type { Course, Session, SessionHours, Student, Member, Snapshot, RoomSummary, CameraSyncInfo } from "./attendance-types";
+import { effectiveClose, phase, computeCameraSync } from "./clock";
+import type { CameraRoomSyncFields } from "./clock";
 import { validateRoster, resolveQr } from "./roster";
 
 export class RequestIssue extends Error {
@@ -179,19 +180,32 @@ export async function snapshot(db: D1Database, owner: string, wantedCourse: stri
   const courseQuery = db.prepare("SELECT c.id,c.code,c.title,c.sample,c.created,(SELECT COUNT(*) FROM students s WHERE s.course_id=c.id) AS size FROM courses c WHERE owner=? ORDER BY c.sample,c.created DESC").bind(owner);
   let courses = (await courseQuery.all<Course>()).results;
   if (!courses.length) { await initialSample(db,owner); courses = (await courseQuery.all<Course>()).results; }
-  const sessions = (await db.prepare(
+  const sessionRows = (await db.prepare(
     'SELECT b.id,b.course_id AS "courseId",b.starts,b.late,b.closes_at AS "closesAt",b.closed,' +
     'b.room_id AS "roomId",r.label AS "roomLabel",b.series_id AS "seriesId",' +
+    'b.close_cache_flagged AS "closeCacheFlagged",' +
     'COUNT(m.mssv) AS size,COUNT(m.scanned) AS present ' +
     'FROM sessions b JOIN courses c ON c.id=b.course_id ' +
     'LEFT JOIN camera_rooms r ON r.id=b.room_id ' +
     'LEFT JOIN session_students m ON m.session_id=b.id ' +
     'WHERE c.owner=? GROUP BY b.id,r.id,r.label ' +
     'ORDER BY (b.closed IS NULL) DESC,b.starts DESC,b.id DESC'
-  ).bind(owner).all<Session>()).results;
+  ).bind(owner).all<Omit<Session, "cameraSync" | "closeCacheFlagged"> & { closeCacheFlagged: number | boolean }>()).results;
   const rooms = (await db.prepare(
-    'SELECT id,label,token_issued AS "issuedAt",revision FROM camera_rooms ORDER BY LOWER(label),id'
+    'SELECT id,label,token_issued AS "issuedAt",revision,' +
+    'last_seen_at AS "lastSeenAt",last_clean_at AS "lastCleanAt",' +
+    'pending_count AS "pendingCount",review_count AS "reviewCount" ' +
+    'FROM camera_rooms ORDER BY LOWER(label),id'
   ).all<RoomSummary>()).results;
+  const roomById = new Map(rooms.map(r => [r.id, r]));
+  const sessions: Session[] = sessionRows.map(s => {
+    const room = s.roomId ? (roomById.get(s.roomId) ?? null) : null;
+    return {
+      ...s,
+      closeCacheFlagged: Boolean(s.closeCacheFlagged),
+      cameraSync: computeCameraSync(room, s, now),
+    };
+  });
   const chosenSession = wantedSession ? sessions.find(v => v.id===wantedSession) : null;
   const course = courses.find(c => c.id === (chosenSession?.courseId || wantedCourse)) || courses[0];
   let session = chosenSession ?? null;
@@ -210,7 +224,7 @@ export async function snapshot(db: D1Database, owner: string, wantedCourse: stri
 function parseRows(rows: unknown) {
   try { return validateRoster(rows); } catch (e) { throw new RequestIssue((e as Error).message); }
 }
-type Action = { action?:string; courseId?:string; sessionId?:string; code?:string; title?:string; students?:unknown; hours?:unknown; raw?:unknown; scanned?:unknown };
+type Action = { action?:string; courseId?:string; sessionId?:string; code?:string; title?:string; students?:unknown; hours?:unknown; raw?:unknown; scanned?:unknown; force?:unknown };
 
 export async function change(db: D1Database, owner: string, input: Action, received: number) {
   if (input.action === "create") {
@@ -252,9 +266,9 @@ export async function change(db: D1Database, owner: string, input: Action, recei
   }
   const sessionId=String(input.sessionId||"");
   const session=await db.prepare(
-    'SELECT b.id,b.starts,b.late,b.closes_at AS "closesAt",b.closed,b.course_id AS "courseId" ' +
+    'SELECT b.id,b.starts,b.late,b.closes_at AS "closesAt",b.closed,b.room_id AS "roomId",b.course_id AS "courseId" ' +
     'FROM sessions b JOIN courses c ON c.id=b.course_id WHERE b.id=? AND c.owner=?'
-  ).bind(sessionId,owner).first<{ id: string; starts: number; late: number; closesAt: number | null; closed: number | null; courseId: string }>();
+  ).bind(sessionId,owner).first<{ id: string; starts: number; late: number; closesAt: number | null; closed: number | null; roomId: string | null; courseId: string }>();
   if (!session) throw new RequestIssue("Không tìm thấy buổi điểm danh.",404);
   if (input.action==="delete_session") {
     await db.batch([
@@ -279,8 +293,24 @@ export async function change(db: D1Database, owner: string, input: Action, recei
     return { courseId:session.courseId, sessionId };
   }
   if (input.action==="close") {
-    await db.prepare("UPDATE sessions SET closed=? WHERE id=? AND closed IS NULL").bind(received,sessionId).run();
-    return { courseId:session.courseId,sessionId };
+    let cameraSync: CameraSyncInfo | null = null;
+    if (session.roomId) {
+      const room = await db.prepare(
+        'SELECT token_issued AS "issuedAt",last_seen_at AS "lastSeenAt",last_clean_at AS "lastCleanAt",' +
+        'pending_count AS "pendingCount",review_count AS "reviewCount" FROM camera_rooms WHERE id=?'
+      ).bind(session.roomId).first<CameraRoomSyncFields>();
+      cameraSync = computeCameraSync(room, session, received);
+    }
+    if (cameraSync?.flagged && !Boolean(input.force)) {
+      throw new RequestIssue("Camera phòng học chưa xác nhận đồng bộ sạch bộ nhớ đệm.", 409, {
+        code: "cache_not_clean",
+        cameraSync,
+      });
+    }
+    const flagged = Boolean(cameraSync?.flagged);
+    await db.prepare("UPDATE sessions SET closed=?,close_cache_flagged=? WHERE id=? AND closed IS NULL")
+      .bind(received, flagged ? 1 : 0, sessionId).run();
+    return { courseId:session.courseId, sessionId, cacheFlagged:flagged, cameraSync };
   }
   if (input.action!=="scan") throw new RequestIssue("Thao tác không hợp lệ.");
   if (session.closed!==null || (session.closesAt!==null && received>=session.closesAt)) throw new RequestIssue("Buổi học đã đóng.",409);
