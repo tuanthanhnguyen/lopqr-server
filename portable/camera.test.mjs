@@ -495,3 +495,75 @@ test("quick pairing codes: claim, single-use replay, expected_room_id guard, inv
     db.close();
   }
 });
+
+test("rejected scan issue logging, remote review clear timestamp, and room deletion cleanup", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    const teacher = client(db);
+    const esp = client(db);
+    const password = "sample test phrase for scan issues";
+    await success(teacher("/api/account", { action: "register", username: "issues.owner", password }));
+
+    const { roomId } = await success(teacher(admin, { action: "create", label: "D9-401" }));
+    const { token } = await success(teacher(admin, { action: "issue", roomId, revision: 0 }));
+    const now = Date.now();
+
+    // 1. Single scan rejected with no_active_session -> recorded in room issues.
+    const singleErr = await esp(devices + "/scans", {
+      event_id: crypto.randomUUID(),
+      mssv: "20230001",
+      scanned_at_ms: now,
+    }, token);
+    assert.equal(singleErr.status, 409);
+    assert.equal(singleErr.body.code, "no_active_session");
+
+    // 2. Open class and send a batch with student_not_enrolled + invalid_scan -> both recorded.
+    await success(teacher(attendance, {
+      action: "create",
+      code: "IT3080",
+      students: [{ mssv: "20230002", name: "Valid Student", group: "IT1" }],
+      hours: { starts: now - 60000, late: now + 600000, closesAt: now + 1200000, roomId },
+    }));
+    const batchErr = await success(esp(devices + "/scans/batch", {
+      scans: [
+        { event_id: crypto.randomUUID(), mssv: "99999999", scanned_at_ms: now },
+        { event_id: "bad-uuid", mssv: "20230003", scanned_at_ms: now },
+      ],
+      pending_after: 0,
+      review_count: 1,
+    }, token));
+    assert.equal(batchErr.results[0].code, "student_not_enrolled");
+    assert.equal(batchErr.results[1].code, "invalid_scan");
+
+    const rooms1 = await success(teacher(admin));
+    const room1 = rooms1.rooms.find(r => r.id === roomId);
+    assert.equal(room1.issues.length, 3);
+    assert.deepEqual(room1.issues.map(i => i.code).sort(), ["invalid_scan", "no_active_session", "student_not_enrolled"]);
+    assert.ok(room1.issues.some(i => i.mssv === "20230001" && i.httpStatus === 409));
+    assert.ok(room1.issues.some(i => i.mssv === "99999999" && i.httpStatus === 422));
+
+    // 3. Clearing issues removes server logs and exposes review_cleared_at_ms to device endpoints.
+    const cleared = await success(teacher(admin, { action: "clear_issues", roomId }));
+    assert.ok(cleared.clearedAt > 0);
+    const rooms2 = await success(teacher(admin));
+    const room2 = rooms2.rooms.find(r => r.id === roomId);
+    assert.equal(room2.issues.length, 0);
+    assert.equal(room2.reviewClearedAt, cleared.clearedAt);
+
+    const sessAfterClear = await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "0" }));
+    assert.equal(sessAfterClear.review_cleared_at_ms, cleared.clearedAt);
+
+    const batchAfterClear = await success(esp(devices + "/scans/batch", {
+      scans: [{ event_id: crypto.randomUUID(), mssv: "20230002", scanned_at_ms: now }],
+      pending_after: 0,
+      review_count: 0,
+    }, token));
+    assert.equal(batchAfterClear.review_cleared_at_ms, cleared.clearedAt);
+
+    // 4. Deleting a room with logged issues succeeds cleanly.
+    await esp(devices + "/scans", { event_id: crypto.randomUUID(), mssv: "88888888", scanned_at_ms: now }, token);
+    await success(teacher(admin, { action: "delete", roomId }));
+  } finally {
+    db.close();
+  }
+});

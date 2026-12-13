@@ -13,6 +13,7 @@ import {
   deviceScanBatch,
   deviceSession,
   parseTelemetryHeaders,
+  recordCameraScanIssue,
   recordDeviceTelemetry,
 } from "./camera-device";
 
@@ -83,6 +84,10 @@ export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwn
         return json(out);
       } catch (error) {
         if (!(error instanceof RequestIssue && error.status === 401)) {
+          if (error instanceof RequestIssue) {
+            const errCode = (error.extra as { code?: string })?.code || "invalid_scan";
+            await recordCameraScanIssue(db, access.id, body, error.status, errCode, error.message, received).catch(() => {});
+          }
           await recordDeviceTelemetry(db, access.id, received, telemetry.pendingCount, telemetry.reviewCount).catch(() => {});
         }
         throw error;

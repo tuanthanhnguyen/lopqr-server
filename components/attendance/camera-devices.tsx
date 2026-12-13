@@ -343,6 +343,20 @@ function Pairing({ room, done, close }: { room: CameraRoom; done: () => void; cl
   </Modal>;
 }
 
+function issueCodeLabel(code: string) {
+  switch (code) {
+    case "no_active_session": return "Không có lớp đang mở trong phòng lúc quét";
+    case "student_not_enrolled": return "MSSV không thuộc danh sách lớp đang mở";
+    case "outside_session": return "Ngoài khung giờ điểm danh của buổi học";
+    case "scan_expired": return "Lượt quét quá hạn 24 giờ";
+    case "clock_ahead": return "Đồng hồ camera chạy nhanh so với máy chủ";
+    case "event_conflict": return "Trùng event_id với một lượt quét khác";
+    case "invalid_scan": return "Dữ liệu lượt quét không hợp lệ";
+    case "wrong_session": return "Buổi học không gắn với phòng này";
+    default: return code;
+  }
+}
+
 function roomCacheStatus(room: CameraRoom) {
   if (room.issuedAt === null) return { tone: "sync-warn", label: "Chưa ghép camera" };
   const pending = room.pendingCount ?? 0;
@@ -481,6 +495,36 @@ export default function CameraDevices({ data, now, onExpired, onRoomsChange }: {
             <div className="camera-telemetry-row"><strong>Xác nhận sạch lúc</strong><span>{room.lastCleanAt !== null ? date(room.lastCleanAt) + " " + time(room.lastCleanAt) : "Chưa có"}</span></div>
           </div>;
         })()}
+        {(room.issues.length > 0 || (room.reviewCount ?? 0) > 0) && <div className="room-issues">
+          <div className="room-issues-head">
+            <span><AlertTriangle size={16} /> Nhật ký lượt lỗi &amp; bị từ chối ({room.issues.length || room.reviewCount})</span>
+            <button type="button" className="btn compact" disabled={busy}
+              onClick={() => void change({ action: "clear_issues", roomId: room.id }, "Đã xóa nhật ký lỗi và gửi lệnh dọn bộ nhớ đệm tới camera.")}>
+              <Trash2 size={14} /> Xóa lỗi
+            </button>
+          </div>
+          {(room.reviewCount ?? 0) > 0 && room.reviewClearedAt !== null && (room.lastSeenAt === null || room.lastSeenAt < room.reviewClearedAt) &&
+            <p className="field-hint">Đã gửi lệnh xóa tới camera — bộ nhớ lỗi trên thiết bị sẽ tự xóa trong ≤60 giây khi camera đồng bộ.</p>}
+          {room.issues.length === 0 && (room.reviewCount ?? 0) > 0 &&
+            <p className="field-hint">Camera đang giữ {room.reviewCount} lượt lỗi cũ trong bộ nhớ flash. Bấm &ldquo;Xóa lỗi&rdquo; để dọn từ xa ở lần đồng bộ tiếp theo.</p>}
+          {room.issues.length > 0 && <ul className="room-issues-list">
+            {room.issues.map(item => {
+              const stamp = item.scannedAtMs ?? item.receivedAtMs;
+              return <li key={item.id} className="room-issue-item">
+                <div className="room-issue-main">
+                  <div className="room-issue-title">
+                    <strong>{issueCodeLabel(item.code)}</strong>
+                    <span className="pill sync-danger">HTTP {item.httpStatus}</span>
+                  </div>
+                  <div className="room-issue-meta">
+                    {item.mssv ? "MSSV: " + item.mssv + " · " : ""}
+                    {date(stamp)} {time(stamp, true)}
+                  </div>
+                </div>
+              </li>;
+            })}
+          </ul>}
+        </div>}
         <div className="room-schedule">
           <div className="room-schedule-head">
             <span><CalendarClock size={16} /> Lịch học sắp tới tại phòng {room.label}</span>

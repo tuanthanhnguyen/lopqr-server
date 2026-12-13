@@ -71,7 +71,7 @@ Send `GET {base_url}/session` with `Authorization: Bearer <token>`. No instructo
 }
 ```
 
-Query on startup and reconnect, and periodically (e.g., every 60 seconds) to keep the UTC clock synchronized against `server_time_ms`, report `X-Device-Queue`/`X-Device-Review` telemetry, and display diagnostic status. `mode` is `"room_schedule"`, indicating that the firmware does **not** need to lock scans to `session.id`. `session` shows the currently open session (or next upcoming scheduled session, or `null`) and includes `closes_at_ms` when auto-close is configured. All timestamps use UTC Unix milliseconds as 64-bit integers. The server caps timestamps up to 2 seconds ahead at the receipt time and rejects larger clock offsets.
+Query on startup and reconnect, and periodically (e.g., every 60 seconds) to keep the UTC clock synchronized against `server_time_ms`, report `X-Device-Queue`/`X-Device-Review` telemetry, and display diagnostic status. `mode` is `"room_schedule"`, indicating that the firmware does **not** need to lock scans to `session.id`. `session` shows the currently open session (or next upcoming scheduled session, or `null`) and includes `closes_at_ms` when auto-close is configured. If an instructor clears device issues from the dashboard, `GET /session` and `POST /scans/batch` also include `review_cleared_at_ms` (Unix ms) so the firmware can clear its local review queue once when a newer timestamp arrives. All timestamps use UTC Unix milliseconds as 64-bit integers. The server caps timestamps up to 2 seconds ahead at the receipt time and rejects larger clock offsets.
 
 ## Report a single scan
 
@@ -158,10 +158,11 @@ Persist the event (`event_id`, `mssv`, `scanned_at_ms`) in flash before acknowle
 | 401 / `invalid_token` | Keep the queue, stop sending with that token, and request a new setup QR for the same room. |
 | 400, 403, 413, 415 / `invalid_body` or 400 / `invalid_scan`, `invalid_batch` | Flag a firmware or configuration error for review. |
 | 404 / `wrong_session` | (Legacy `session_id` mode only) Set aside the event and refresh the session for new scans. |
-| 409 / `no_active_session` | Set aside the event and report that no scheduled class was open in this room at that timestamp. |
-| 409 / `outside_session` | (Legacy `session_id` mode only) Set aside the event and show that the session did not accept that timestamp. |
-| 409 / `event_conflict` | Set aside the event and flag unexpected reuse of a UUID. |
-| 422 / `student_not_enrolled`, `scan_expired` | Set aside the event and report the reason. |
+| 409 / `no_active_session` | Discard from pending queue and report that no scheduled class was open in this room at that timestamp (logged server-side; does not block the device review queue). |
+| 409 / `outside_session` | (Legacy `session_id` mode only) Discard from pending queue and show that the session did not accept that timestamp (logged server-side). |
+| 409 / `event_conflict` | Set aside the event in the review queue and flag unexpected reuse of a UUID. |
+| 422 / `student_not_enrolled` | Discard from pending queue and report that the MSSV is not enrolled (logged server-side; does not block the device review queue). |
+| 422 / `scan_expired` | Set aside the event in the review queue and report the reason. |
 | 422 / `clock_ahead` | Resynchronize the clock. Keep the original payload and flag the event for review if the capture timestamp is unreliable. |
 | Timeout, connection failure, 429, or 5xx | Keep the same event and retry with exponential backoff and jitter. Honor `Retry-After` when provided. |
 

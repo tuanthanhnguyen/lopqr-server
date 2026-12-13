@@ -509,6 +509,15 @@ th:last-child,td:last-child{padding-right:20px}
 .pair-warn.danger{background:var(--danger-soft);border-color:var(--danger-border);color:var(--danger-ink)}
 .pair-warn svg{flex:none;margin-top:2px}
 .pair-qr-meta{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}
+.room-issues{display:grid;gap:10px;padding-top:12px;border-top:1px solid var(--line)}
+.room-issues-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:.9rem;font-weight:630;color:var(--ink-strong)}
+.room-issues-head>span:first-child{display:inline-flex;align-items:center;gap:7px}
+.room-issues-head svg{color:var(--danger)}
+.room-issues-list{display:grid;gap:7px;list-style:none;margin:0;padding:0;max-height:240px;overflow-y:auto}
+.room-issue-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border:1px solid var(--danger-border);border-radius:10px;background:var(--danger-soft)}
+.room-issue-main{display:grid;gap:3px;min-width:0}
+.room-issue-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:.84rem;color:var(--ink-strong)}
+.room-issue-meta{font-size:.77rem;color:var(--muted);font-variant-numeric:tabular-nums}
 
 .admin-shell{display:grid;gap:18px}
 .admin-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}

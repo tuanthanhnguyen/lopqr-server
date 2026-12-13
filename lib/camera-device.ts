@@ -27,6 +27,17 @@ export type RoomScheduleItem = {
   owned: boolean;
 };
 
+export type CameraScanIssue = {
+  id: string;
+  eventId: string | null;
+  mssv: string | null;
+  scannedAtMs: number | null;
+  httpStatus: number;
+  code: string;
+  error: string;
+  receivedAtMs: number;
+};
+
 export type CameraRoom = {
   id: string;
   label: string;
@@ -38,9 +49,11 @@ export type CameraRoom = {
   lastCleanAt: number | null;
   pendingCount: number | null;
   reviewCount: number | null;
+  reviewClearedAt: number | null;
   totalSessions: number;
   sessionId: string | null;
   schedule: RoomScheduleItem[];
+  issues: CameraScanIssue[];
 };
 
 export type DeviceTelemetry = {
@@ -89,7 +102,7 @@ type BatchResultItem =
       code: string;
       error: string;
     };
-type Access = { id: string; label: string; hash: string };
+type Access = { id: string; label: string; hash: string; reviewClearedAt: number | null };
 type Input = Record<string, unknown>;
 
 function parseFlag01(raw: unknown, field: string): 0 | 1 {
@@ -184,11 +197,39 @@ export async function recordDeviceTelemetry(
   ).bind(received, pendingCount, reviewCount, pendingCount, reviewCount, received, roomId).run();
 }
 
+export async function recordCameraScanIssue(
+  db: D1Database,
+  roomId: string,
+  rawScan: Input | null,
+  httpStatus: number,
+  code: string,
+  error: string,
+  received: number
+) {
+  const rawEv = rawScan && typeof rawScan.event_id === "string" ? rawScan.event_id.trim() : "";
+  const eventId = rawEv ? rawEv.slice(0, 64) : null;
+  const rawMssv = rawScan && typeof rawScan.mssv === "string" ? cleanMssv(rawScan.mssv) : "";
+  const mssv = rawMssv ? rawMssv.slice(0, 32) : null;
+  const rawTs = rawScan?.scanned_at_ms;
+  const scannedAtMs = typeof rawTs === "number" && Number.isSafeInteger(rawTs) && rawTs > 0 ? rawTs : null;
+  const id = crypto.randomUUID();
+  await db.batch([
+    db.prepare(
+      "INSERT INTO camera_scan_issues(id,room_id,event_id,mssv,scanned_at_ms,http_status,code,error,received_at_ms) VALUES(?,?,?,?,?,?,?,?,?)"
+    ).bind(id, roomId, eventId, mssv, scannedAtMs, httpStatus, code.slice(0, 64), error.slice(0, 240), received),
+    db.prepare(
+      "DELETE FROM camera_scan_issues WHERE room_id=? AND id NOT IN " +
+      "(SELECT id FROM camera_scan_issues WHERE room_id=? ORDER BY received_at_ms DESC,id DESC LIMIT 30)"
+    ).bind(roomId, roomId),
+  ]);
+}
+
 export async function cameraRooms(db: D1Database, owner: string, now = Date.now(), isAdmin = false) {
   const roomRows = (await db.prepare(
     'SELECT r.id,r.label,r.owner,a.username AS "ownerUsername",r.token_issued AS "issuedAt",r.revision,' +
     'r.last_seen_at AS "lastSeenAt",r.last_clean_at AS "lastCleanAt",' +
     'r.pending_count AS "pendingCount",r.review_count AS "reviewCount",' +
+    'r.review_cleared_at AS "reviewClearedAt",' +
     '(SELECT COUNT(*) FROM sessions s WHERE s.room_id=r.id) AS "totalSessions" ' +
     "FROM camera_rooms r LEFT JOIN instructor_accounts a ON a.owner=r.owner " +
     "ORDER BY LOWER(r.label),r.id"
@@ -203,6 +244,7 @@ export async function cameraRooms(db: D1Database, owner: string, now = Date.now(
     lastCleanAt: number | null;
     pendingCount: number | null;
     reviewCount: number | null;
+    reviewClearedAt: number | null;
     totalSessions: number;
   }>()).results;
 
@@ -223,6 +265,30 @@ export async function cameraRooms(db: D1Database, owner: string, now = Date.now(
     closed: number | null;
     owner: string;
   }>()).results;
+
+  const issueRows = (await db.prepare(
+    'SELECT id,room_id AS "roomId",event_id AS "eventId",mssv,scanned_at_ms AS "scannedAtMs",' +
+    'http_status AS "httpStatus",code,error,received_at_ms AS "receivedAtMs" ' +
+    "FROM camera_scan_issues ORDER BY received_at_ms DESC,id DESC"
+  ).all<CameraScanIssue & { roomId: string }>()).results;
+
+  const issuesByRoom = new Map<string, CameraScanIssue[]>();
+  for (const row of issueRows) {
+    const list = issuesByRoom.get(row.roomId) ?? [];
+    if (list.length < 30) {
+      list.push({
+        id: row.id,
+        eventId: row.eventId,
+        mssv: row.mssv,
+        scannedAtMs: row.scannedAtMs,
+        httpStatus: row.httpStatus,
+        code: row.code,
+        error: row.error,
+        receivedAtMs: row.receivedAtMs,
+      });
+      issuesByRoom.set(row.roomId, list);
+    }
+  }
 
   const byRoom = new Map<string, RoomScheduleItem[]>();
   for (const row of scheduleRows) {
@@ -254,9 +320,11 @@ export async function cameraRooms(db: D1Database, owner: string, now = Date.now(
       lastCleanAt: r.lastCleanAt,
       pendingCount: r.pendingCount,
       reviewCount: r.reviewCount,
+      reviewClearedAt: r.reviewClearedAt,
       totalSessions: r.totalSessions,
       sessionId: current?.id ?? null,
       schedule,
+      issues: issuesByRoom.get(r.id) ?? [],
     };
   });
   return { rooms };
@@ -269,6 +337,7 @@ export async function deleteRoomData(db: D1Database, roomId: string) {
     db.prepare("UPDATE sessions SET room_id=NULL WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_room_sessions WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_scan_events WHERE room_id=?").bind(roomId),
+    db.prepare("DELETE FROM camera_scan_issues WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_rooms WHERE id=?").bind(roomId),
   ]);
@@ -331,6 +400,14 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
     return { roomId: id, sessionId };
   }
 
+  if (body.action === "clear_issues") {
+    await db.batch([
+      db.prepare("DELETE FROM camera_scan_issues WHERE room_id=?").bind(id),
+      db.prepare("UPDATE camera_rooms SET review_cleared_at=? WHERE id=?").bind(now, id),
+    ]);
+    return { roomId: id, clearedAt: now };
+  }
+
   if (body.action === "pair") {
     if (typeof body.revision !== "number" || !Number.isSafeInteger(body.revision)) {
       throw new RequestIssue("Hãy tải lại danh sách phòng.");
@@ -377,9 +454,10 @@ export async function deviceAccess(db: D1Database, req: Request): Promise<Access
   const match = /^Bearer (lqr_cam_[a-f0-9]{64})$/i.exec(req.headers.get("Authorization") ?? "");
   if (!match) throw invalidToken();
   const hash = await tokenHash(match[1]);
-  const room = await db.prepare("SELECT id,label FROM camera_rooms WHERE token_hash=?").bind(hash).first<{ id: string; label: string }>();
+  const room = await db.prepare('SELECT id,label,review_cleared_at AS "reviewClearedAt" FROM camera_rooms WHERE token_hash=?')
+    .bind(hash).first<{ id: string; label: string; reviewClearedAt: number | null }>();
   if (!room) throw invalidToken();
-  return { id: room.id, label: room.label, hash };
+  return { id: room.id, label: room.label, hash, reviewClearedAt: room.reviewClearedAt };
 }
 
 export async function deviceSession(db: D1Database, access: Access, now: number) {
@@ -406,6 +484,7 @@ export async function deviceSession(db: D1Database, access: Access, now: number)
     server_time_ms: now,
     max_delay_ms: maxDelayMs,
     mode: "room_schedule",
+    ...(access.reviewClearedAt !== null ? { review_cleared_at_ms: access.reviewClearedAt } : {}),
     session: active === null ? null : {
       id: active.id,
       course_code: active.course_code,
@@ -450,7 +529,7 @@ export async function deviceClaim(
 
   const codeHash = await tokenHash(rawCode);
   const row = await db.prepare(
-    "SELECT p.room_id,p.config_json,p.expires_at,p.consumed_at,r.label " +
+    'SELECT p.room_id,p.config_json,p.expires_at,p.consumed_at,r.label,r.review_cleared_at AS "reviewClearedAt" ' +
     "FROM camera_pairing_codes p JOIN camera_rooms r ON r.id=p.room_id " +
     "WHERE p.code_hash=?"
   ).bind(codeHash).first<{
@@ -459,6 +538,7 @@ export async function deviceClaim(
     expires_at: number;
     consumed_at: number | null;
     label: string;
+    reviewClearedAt: number | null;
   }>();
 
   if (!row || row.consumed_at !== null || row.expires_at <= received) {
@@ -486,7 +566,7 @@ export async function deviceClaim(
     throw deviceIssue("invalid_pairing_code", 401, "Pairing code is invalid or expired.");
   }
 
-  const sessionData = await deviceSession(db, { id: row.room_id, label: row.label, hash }, received);
+  const sessionData = await deviceSession(db, { id: row.room_id, label: row.label, hash, reviewClearedAt: row.reviewClearedAt }, received);
   await recordDeviceTelemetry(db, row.room_id, received, telemetry?.pendingCount ?? null, telemetry?.reviewCount ?? null);
 
   let config: DeviceSetupConfig | null = null;
@@ -681,12 +761,14 @@ export async function deviceScanBatch(
   const results: BatchResultItem[] = [];
   for (const item of scans) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
+      const msg = "Provide a UUIDv4 event_id, MSSV string, Unix timestamp in milliseconds, and optional session_id.";
       results.push({
         event_id: "",
         http_status: 400,
         code: "invalid_scan",
-        error: "Provide a UUIDv4 event_id, MSSV string, Unix timestamp in milliseconds, and optional session_id.",
+        error: msg,
       });
+      await recordCameraScanIssue(db, access.id, null, 400, "invalid_scan", msg, received).catch(() => {});
       continue;
     }
     const record = item as Input;
@@ -705,12 +787,14 @@ export async function deviceScanBatch(
     } catch (err) {
       if (err instanceof RequestIssue) {
         if (err.status === 401) throw err;
+        const errCode = (err.extra as { code?: string })?.code || "invalid_scan";
         results.push({
           event_id: typeof record.event_id === "string" ? record.event_id : "",
           http_status: err.status,
-          code: (err.extra as { code?: string })?.code || "invalid_scan",
+          code: errCode,
           error: err.message,
         });
+        await recordCameraScanIssue(db, access.id, record, err.status, errCode, err.message, received).catch(() => {});
       } else {
         throw err;
       }
@@ -726,5 +810,9 @@ export async function deviceScanBatch(
     bodyPending ?? headerTelemetry?.pendingCount ?? null,
     bodyReview ?? headerTelemetry?.reviewCount ?? null
   );
-  return { server_time_ms: received, results };
+  return {
+    server_time_ms: received,
+    ...(access.reviewClearedAt !== null ? { review_cleared_at_ms: access.reviewClearedAt } : {}),
+    results,
+  };
 }
