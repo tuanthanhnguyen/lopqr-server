@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { CalendarClock, Camera, Check, ChevronDown, Copy, DoorOpen, KeyRound, Lock, Pencil, Plus, QrCode, Search, Trash2, Wifi } from "lucide-react";
-import type { CameraRoom } from "../../lib/camera-device";
+import { AlertTriangle, CalendarClock, Camera, Check, Copy, DoorOpen, KeyRound, Lock, Pencil, Plus, QrCode, Search, Settings2, Trash2, Wifi } from "lucide-react";
+import type { CameraRoom, DeviceSetupConfig } from "../../lib/camera-device";
 import type { Snapshot } from "../../lib/attendance-types";
-import { ApiError, api, qrImage } from "../../lib/browser-tools";
+import { ApiError, api, qrImageInfo } from "../../lib/browser-tools";
 import { date, effectiveClose, time } from "../../lib/clock";
 import { folded } from "../../lib/roster";
 import { LiveBadge, Modal } from "./ui";
@@ -18,11 +18,71 @@ type EspOptions = {
   ssid: string;
   wifipass: string;
   flash: string;
-  vflip: boolean;
-  hmirror: boolean;
+  vflip: "" | "0" | "1";
+  hmirror: "" | "0" | "1";
+  cd: string;
+  ntp: string;
 };
 
-function pairingJson(key: string, extra: string, baseUrl: string, roomId: string, token: string, esp?: EspOptions) {
+function escapePipeField(value: string) {
+  return value.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
+}
+
+function parseEspSetupConfig(includeEspCfg: boolean, esp: EspOptions): DeviceSetupConfig | undefined {
+  if (!includeEspCfg) return undefined;
+  const cfg: DeviceSetupConfig = {};
+  if (esp.flash.trim() !== "") {
+    const f = Number(esp.flash);
+    if (!Number.isInteger(f) || f < 0 || f > 255) {
+      throw new Error("Độ sáng đèn Flash cần là số nguyên từ 0 đến 255.");
+    }
+    cfg.flash = f;
+  }
+  if (esp.vflip === "0" || esp.vflip === "1") cfg.vflip = Number(esp.vflip) as 0 | 1;
+  if (esp.hmirror === "0" || esp.hmirror === "1") cfg.hmirror = Number(esp.hmirror) as 0 | 1;
+  if (esp.cd.trim() !== "") {
+    const cd = Number(esp.cd);
+    if (!Number.isInteger(cd) || cd < 500 || cd > 30000) {
+      throw new Error("Thời gian chống quét trùng cần từ 500 đến 30000 ms.");
+    }
+    cfg.cd = cd;
+  }
+  const ntp = esp.ntp.trim();
+  if (ntp) {
+    if (ntp.length > 64 || /\s/.test(ntp)) {
+      throw new Error("Máy chủ NTP cần dài 1–64 ký tự và không chứa khoảng trắng.");
+    }
+    cfg.ntp = ntp;
+  }
+  return Object.keys(cfg).length > 0 ? cfg : undefined;
+}
+
+function buildQuickPairingPayload(
+  code: string,
+  opts: { includeWifi: boolean; ssid: string; wifipass: string; includeOrigin: boolean; origin: string }
+) {
+  if (!opts.includeWifi && !opts.includeOrigin) {
+    return "LQR1:" + code;
+  }
+  const ssid = opts.includeWifi ? escapePipeField(opts.ssid) : "";
+  const pass = opts.includeWifi ? escapePipeField(opts.wifipass) : "";
+  const parts = ["LQR1", code, ssid, pass];
+  if (opts.includeOrigin) parts.push(escapePipeField(opts.origin));
+  const payload = parts.join("|");
+  if (new TextEncoder().encode(payload).length > 500) {
+    throw new Error("Cấu hình QR vượt 500 byte. Hãy rút ngắn tên hoặc mật khẩu Wi-Fi.");
+  }
+  return payload;
+}
+
+function pairingJson(
+  key: string,
+  extra: string,
+  baseUrl: string,
+  roomId: string,
+  token: string,
+  opts: { includeWifi: boolean; includeEspCfg: boolean; esp: EspOptions }
+) {
   if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(key) || key === "constructor" || key === "prototype") {
     throw new Error("Tên trường chứa cấu hình cần có 1–32 ký tự, bắt đầu bằng một chữ cái.");
   }
@@ -37,21 +97,19 @@ function pairingJson(key: string, extra: string, baseUrl: string, roomId: string
     throw new Error("Các trường bổ sung cần là một đối tượng JSON và dùng tên khác trường chứa cấu hình.");
   }
   const merged: Record<string, unknown> = { ...fields };
-  if (esp) {
-    const ssid = esp.ssid.trim();
-    if (ssid) {
-      merged.SSID = ssid;
-      if (esp.wifipass) merged.wifipass = esp.wifipass;
-    }
-    if (esp.flash.trim() !== "") {
-      const f = Number(esp.flash);
-      if (!Number.isInteger(f) || f < 0 || f > 255) {
-        throw new Error("Độ sáng đèn Flash cần là số nguyên từ 0 đến 255.");
-      }
-      merged.flash = f;
-    }
-    if (esp.vflip) merged.vflip = 1;
-    if (esp.hmirror) merged.hmirror = 1;
+  if (opts.includeWifi) {
+    const ssid = opts.esp.ssid.trim();
+    if (!ssid) throw new Error("Hãy nhập tên Wi-Fi (SSID) hoặc tắt tùy chọn gửi Wi-Fi.");
+    merged.SSID = ssid;
+    if (opts.esp.wifipass) merged.wifipass = opts.esp.wifipass;
+  }
+  const cfg = parseEspSetupConfig(opts.includeEspCfg, opts.esp);
+  if (cfg) {
+    if (cfg.flash !== undefined) merged.flash = cfg.flash;
+    if (cfg.vflip !== undefined) merged.vflip = cfg.vflip;
+    if (cfg.hmirror !== undefined) merged.hmirror = cfg.hmirror;
+    if (cfg.cd !== undefined) merged.cd = cfg.cd;
+    if (cfg.ntp !== undefined) merged.ntp = cfg.ntp;
   }
   const value = JSON.stringify({
     ...merged,
@@ -62,10 +120,17 @@ function pairingJson(key: string, extra: string, baseUrl: string, roomId: string
 }
 
 function Pairing({ room, done, close }: { room: CameraRoom; done: () => void; close: () => void }) {
+  const [includeWifi, setIncludeWifi] = useState(false);
+  const [includeEspCfg, setIncludeEspCfg] = useState(false);
+  const [includeCustomOrigin, setIncludeCustomOrigin] = useState(false);
+  const [useLegacyJson, setUseLegacyJson] = useState(false);
   const [key, setKey] = useState(defaultKey);
   const [extra, setExtra] = useState("{}");
-  const [esp, setEsp] = useState<EspOptions>({ ssid: "", wifipass: "", flash: "", vflip: false, hmirror: false });
+  const [esp, setEsp] = useState<EspOptions>({ ssid: "", wifipass: "", flash: "", vflip: "", hmirror: "", cd: "", ntp: "" });
   const [payload, setPayload] = useState("");
+  const [pairCode, setPairCode] = useState("");
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [qrMeta, setQrMeta] = useState<{ modules: number; version: number } | null>(null);
   const [image, setImage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -76,15 +141,54 @@ function Pairing({ room, done, close }: { room: CameraRoom; done: () => void; cl
     setError("");
     setBusy(true);
     try {
-      const baseUrl = location.origin + apiPath;
-      const preview = pairingJson(key, extra, baseUrl, room.id, previewToken, esp);
-      // Load and check the QR generator before replacing any active credential.
-      await qrImage(preview);
-      const { token } = await api<{ token: string }>(adminPath, { action: "issue", roomId: room.id, revision: room.revision });
-      const json = pairingJson(key, extra, baseUrl, room.id, token, esp);
-      setPayload(json);
-      done();
-      setImage(await qrImage(json));
+      if (useLegacyJson) {
+        const baseUrl = location.origin + apiPath;
+        const preview = pairingJson(key, extra, baseUrl, room.id, previewToken, { includeWifi, includeEspCfg, esp });
+        await qrImageInfo(preview, { ecc: "L", dark: "#000000" });
+        const { token } = await api<{ token: string }>(adminPath, { action: "issue", roomId: room.id, revision: room.revision });
+        const json = pairingJson(key, extra, baseUrl, room.id, token, { includeWifi, includeEspCfg, esp });
+        const rendered = await qrImageInfo(json, { ecc: "L", dark: "#000000" });
+        setPayload(json);
+        setPairCode("");
+        setExpiresAt(null);
+        setQrMeta({ modules: rendered.modules, version: rendered.version });
+        setImage(rendered.url);
+        done();
+      } else {
+        const ssid = esp.ssid.trim();
+        if (includeWifi && !ssid) {
+          throw new Error("Hãy nhập tên Wi-Fi (SSID) hoặc tắt tùy chọn gửi Wi-Fi.");
+        }
+        const config = parseEspSetupConfig(includeEspCfg, esp);
+        // Validate length before generating server pairing code.
+        buildQuickPairingPayload("0".repeat(16), {
+          includeWifi,
+          ssid,
+          wifipass: esp.wifipass,
+          includeOrigin: includeCustomOrigin,
+          origin: location.origin,
+        });
+        const issued = await api<{ code: string; expiresAt: number }>(adminPath, {
+          action: "pair",
+          roomId: room.id,
+          revision: room.revision,
+          ...(config ? { config } : {}),
+        });
+        const text = buildQuickPairingPayload(issued.code, {
+          includeWifi,
+          ssid,
+          wifipass: esp.wifipass,
+          includeOrigin: includeCustomOrigin,
+          origin: location.origin,
+        });
+        const rendered = await qrImageInfo(text, { ecc: "L", dark: "#000000" });
+        setPayload(text);
+        setPairCode(issued.code);
+        setExpiresAt(issued.expiresAt);
+        setQrMeta({ modules: rendered.modules, version: rendered.version });
+        setImage(rendered.url);
+        done();
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -108,57 +212,126 @@ function Pairing({ room, done, close }: { room: CameraRoom; done: () => void; cl
     <form onSubmit={pair}>
       <div className="modal-body camera-pair">
         {payload ? <>
-          <p>Đưa mã QR này trước ống kính camera khi thiết bị đang ở chế độ cài đặt (Setup Mode). Mã chứa khóa xác thực phòng và chỉ hiển thị một lần tại đây.</p>
+          <p>{pairCode
+            ? "Đưa mã QR gọn này trước ống kính camera đang ở Setup Mode. Camera sẽ tự đổi mã dùng 1 lần lấy khóa phòng vĩnh viễn qua HTTPS."
+            : "Đưa mã QR JSON này trước ống kính camera khi thiết bị đang ở chế độ cài đặt (Setup Mode). Mã chứa khóa xác thực phòng và chỉ hiển thị một lần tại đây."}</p>
           {image && <img className="camera-setup-qr" src={image} alt="Mã QR cài đặt camera" />}
+          {qrMeta && <div className="pair-qr-meta">
+            <span className={"pill " + (qrMeta.version <= 3 ? "sync-clean" : qrMeta.version <= 6 ? "sync-warn" : "sync-danger")}>
+              QR V{qrMeta.version} · {qrMeta.modules}×{qrMeta.modules} ô{qrMeta.version <= 2 ? " · Quét tức thì" : qrMeta.version >= 8 ? " · Rất dày (chậm)" : ""}
+            </span>
+            {expiresAt && <span className="pill phase-closed">Dùng 1 lần · Hết hạn {time(expiresAt)}</span>}
+          </div>}
           <div className="field">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span>JSON cài đặt</span>
+              <span>{pairCode ? "Chuỗi ghép nhanh" : "JSON cài đặt"}</span>
               <button type="button" className="text-btn" onClick={() => void copyPayload()}>
-                {copied ? <><Check size={14} /> Đã sao chép</> : <><Copy size={14} /> Sao chép JSON</>}
+                {copied ? <><Check size={14} /> Đã sao chép</> : <><Copy size={14} /> Sao chép</>}
               </button>
             </div>
-            <textarea className="camera-json" rows={4} readOnly value={payload} onFocus={event => event.target.select()} />
+            <textarea className="camera-json" rows={pairCode ? 2 : 4} readOnly value={payload} onFocus={event => event.target.select()} />
           </div>
         </> : <>
-          <p>{room.issuedAt === null ? "Tạo mã QR ghép nối một lần để camera phòng học tự động đồng bộ lịch và gửi điểm danh về đúng phòng." :
-            "Cấp mã mới sẽ vô hiệu hóa mã hiện tại ngay lập tức. Hãy đưa mã mới vào camera để kết nối lại."}</p>
-          <details className="collapsible-box">
-            <summary>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}><Wifi size={15} /> Cài đặt Wi-Fi &amp; camera ESP32 (tùy chọn)</span>
-              <ChevronDown size={15} />
-            </summary>
-            <div className="collapsible-inner">
+          <p>{room.issuedAt === null
+            ? "Mặc định tạo mã QR ghép nhanh dùng 1 lần (21×21 ô, siêu gọn để ESP32-CAM quét tức thì). Khóa phòng vĩnh viễn được cấp qua HTTPS và không hiển thị lên màn hình."
+            : "Mặc định tạo mã ghép nhanh dùng 1 lần (21×21 ô). Mã cũ của phòng chỉ bị thay thế khi camera mới xác thực mã này thành công."}</p>
+
+          <div className="pair-toggle-card">
+            <label className="pair-toggle-head">
+              <input type="checkbox" checked={includeWifi} onChange={e => setIncludeWifi(e.target.checked)} />
+              <Wifi size={15} />
+              <span>Kèm Wi-Fi trong mã QR</span>
+            </label>
+            {includeWifi && <div className="pair-toggle-body">
+              <div className="pair-warn" role="note">
+                <AlertTriangle size={15} />
+                <span>Nhúng Wi-Fi làm mã QR dày hơn (tăng từ V1 21×21 lên V3–V5, quét chậm hơn) và lưu mật khẩu dạng rõ trong QR. Chỉ bật khi camera chưa có Wi-Fi.</span>
+              </div>
               <div className="field-grid">
                 <label className="field">Tên Wi-Fi (SSID)
-                  <input maxLength={64} placeholder="Để trống nếu giữ nguyên" value={esp.ssid} onChange={e => setEsp({ ...esp, ssid: e.target.value })} />
+                  <input required={includeWifi} maxLength={64} placeholder="VD: HUST_Classroom" value={esp.ssid} onChange={e => setEsp({ ...esp, ssid: e.target.value })} />
                 </label>
                 <label className="field">Mật khẩu Wi-Fi
-                  <input type="password" maxLength={64} placeholder="Tùy chọn" value={esp.wifipass} onChange={e => setEsp({ ...esp, wifipass: e.target.value })} />
+                  <input type="password" maxLength={64} placeholder="Để trống nếu mạng mở" value={esp.wifipass} onChange={e => setEsp({ ...esp, wifipass: e.target.value })} />
                 </label>
+              </div>
+            </div>}
+          </div>
+
+          <div className="pair-toggle-card">
+            <label className="pair-toggle-head">
+              <input type="checkbox" checked={includeEspCfg} onChange={e => setIncludeEspCfg(e.target.checked)} />
+              <Settings2 size={15} />
+              <span>Tùy chỉnh cấu hình ESP32 (Flash, lật ảnh, chống trùng, NTP)</span>
+            </label>
+            {includeEspCfg && <div className="pair-toggle-body">
+              <div className="pair-warn" role="note">
+                <AlertTriangle size={15} />
+                <span>{useLegacyJson
+                  ? "Ở chế độ JSON cũ, các trường này làm mã QR dày hơn đáng kể. Chỉnh sai vflip/hmirror hoặc độ sáng Flash quá cao có thể khiến camera khó đọc mã."
+                  : "Trong chế độ ghép nhanh, cấu hình này được gửi qua HTTPS nên không làm phình mã QR. Tuy nhiên, chỉnh sai vflip/hmirror hoặc Flash quá sáng có thể làm giảm khả năng quét."}</span>
               </div>
               <div className="field-grid">
                 <label className="field">Đèn Flash (0–255)
-                  <input type="number" min={0} max={255} placeholder="VD: 128" value={esp.flash} onChange={e => setEsp({ ...esp, flash: e.target.value })} />
+                  <input type="number" min={0} max={255} placeholder="Mặc định: 12" value={esp.flash} onChange={e => setEsp({ ...esp, flash: e.target.value })} />
                 </label>
-                <div className="field">Hướng ảnh camera
-                  <label className="inline-check"><input type="checkbox" checked={esp.vflip} onChange={e => setEsp({ ...esp, vflip: e.target.checked })} /> Lật dọc (vflip)</label>
-                  <label className="inline-check"><input type="checkbox" checked={esp.hmirror} onChange={e => setEsp({ ...esp, hmirror: e.target.checked })} /> Lật ngang (hmirror)</label>
-                </div>
+                <label className="field">Chống quét trùng (ms)
+                  <input type="number" min={500} max={30000} placeholder="Mặc định: 3000" value={esp.cd} onChange={e => setEsp({ ...esp, cd: e.target.value })} />
+                </label>
               </div>
-            </div>
-          </details>
-          <details className="collapsible-box">
-            <summary>
-              <span>Tùy chọn JSON nâng cao</span>
-              <ChevronDown size={15} />
-            </summary>
-            <div className="collapsible-inner">
+              <div className="field-grid">
+                <label className="field">Lật dọc (vflip)
+                  <select value={esp.vflip} onChange={e => setEsp({ ...esp, vflip: e.target.value as EspOptions["vflip"] })}>
+                    <option value="">Giữ nguyên trên thiết bị</option>
+                    <option value="1">Bật (1)</option>
+                    <option value="0">Tắt (0)</option>
+                  </select>
+                </label>
+                <label className="field">Lật ngang (hmirror)
+                  <select value={esp.hmirror} onChange={e => setEsp({ ...esp, hmirror: e.target.value as EspOptions["hmirror"] })}>
+                    <option value="">Giữ nguyên trên thiết bị</option>
+                    <option value="1">Bật (1)</option>
+                    <option value="0">Tắt (0)</option>
+                  </select>
+                </label>
+              </div>
+              <label className="field">Máy chủ NTP (tùy chọn)
+                <input maxLength={64} placeholder="Mặc định: pool.ntp.org" value={esp.ntp} onChange={e => setEsp({ ...esp, ntp: e.target.value })} />
+              </label>
+            </div>}
+          </div>
+
+          {!useLegacyJson && <div className="pair-toggle-card">
+            <label className="pair-toggle-head">
+              <input type="checkbox" checked={includeCustomOrigin} onChange={e => setIncludeCustomOrigin(e.target.checked)} />
+              <DoorOpen size={15} />
+              <span>Nhúng địa chỉ máy chủ tùy chỉnh vào QR</span>
+            </label>
+            {includeCustomOrigin && <div className="pair-toggle-body">
+              <div className="pair-warn" role="note">
+                <AlertTriangle size={15} />
+                <span>Làm mã QR dày hơn (tăng từ V1 lên V3+). Chỉ bật nếu camera chưa cấu hình origin tới <code>{location.origin}</code>.</span>
+              </div>
+            </div>}
+          </div>}
+
+          <div className="pair-toggle-card">
+            <label className="pair-toggle-head">
+              <input type="checkbox" checked={useLegacyJson} onChange={e => setUseLegacyJson(e.target.checked)} />
+              <QrCode size={15} />
+              <span>Chế độ JSON đầy đủ cũ (firmware cũ / trường JSON tùy biến)</span>
+            </label>
+            {useLegacyJson && <div className="pair-toggle-body">
+              <div className="pair-warn danger" role="note">
+                <AlertTriangle size={15} />
+                <span>Cảnh báo: Chế độ JSON cũ tạo mã QR rất dày (Version 10–13, 57×57 đến 69×69 ô) khiến ESP32-CAM quét chậm, hiển thị khóa vĩnh viễn lên màn hình và vô hiệu hóa mã hiện tại ngay lập tức.</span>
+              </div>
               <label className="field"><span>Trường chứa cấu hình</span><input required maxLength={32} value={key}
                 onChange={event => setKey(event.target.value)} /></label>
               <label className="field"><span>Các trường JSON bổ sung</span><textarea className="camera-json" rows={3} maxLength={1000}
                 value={extra} onChange={event => setExtra(event.target.value)} /></label>
-            </div>
-          </details>
+            </div>}
+          </div>
         </>}
         {error && <p role="alert" className="form-error">{error}</p>}
       </div>

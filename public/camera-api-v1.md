@@ -4,7 +4,29 @@ The camera firmware decodes a student QR and reports the MSSV over HTTPS. Each p
 
 ## Provisioning
 
-Enter setup mode through a deliberate local action, such as a long press. Scan the instructor’s setup QR. The default JSON envelope is:
+Enter setup mode through a deliberate local action, such as a long press. Scan the instructor’s setup QR.
+
+### Quick Pairing (default)
+
+By default, the web dashboard generates a single-use, 10-minute pairing code encoded in a compact QR string:
+
+- Minimal (`21×21` QR Version 1): `LQR1:<16-char code>`
+- With optional Wi-Fi / custom origin: `LQR1|<16-char code>|<escaped-ssid>|<escaped-pass>[|<origin>]` (where `\` and `|` inside fields are backslash-escaped).
+
+The 16-character code uses the unambiguous uppercase alphabet `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`. Exchange it once at `POST {base_url}/claim` (without `Authorization` header):
+
+```json
+{
+  "code": "ABCD2345EFGH6789",
+  "expected_room_id": "<optional room ID when queued scans exist>"
+}
+```
+
+On HTTP 200, the server atomically consumes the pairing code, rotates the room access token, and returns the standard `GET /session` response along with `token` and any optional `config` (`flash`, `vflip`, `hmirror`, `cd`, `ntp`). On `expected_room_id` mismatch, the server returns `409 room_mismatch` without consuming the code.
+
+### Legacy JSON provisioning
+
+For older firmware or custom JSON envelopes, the instructor can toggle the legacy JSON QR mode:
 
 ```json
 {

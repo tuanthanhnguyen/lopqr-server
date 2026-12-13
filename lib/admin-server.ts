@@ -336,9 +336,10 @@ export async function adminAction(
 
   if (action === "revoke_room_token") {
     const roomId = typeof body.roomId === "string" ? body.roomId : "";
-    const res = await db.prepare(
-      "UPDATE camera_rooms SET token_hash=NULL, token_issued=NULL, revision=revision+1 WHERE id=?"
-    ).bind(roomId).run();
+    const [, res] = await db.batch([
+      db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=?").bind(roomId),
+      db.prepare("UPDATE camera_rooms SET token_hash=NULL, token_issued=NULL, revision=revision+1 WHERE id=?").bind(roomId),
+    ]);
     if (!res.meta.changes) throw new RequestIssue("Không tìm thấy phòng học.", 404);
     return { roomId, revoked: true };
   }
@@ -362,6 +363,7 @@ export async function adminAction(
     const [sessionsRes, limitsRes] = await db.batch([
       db.prepare("DELETE FROM login_sessions WHERE expires<=?").bind(now),
       db.prepare("DELETE FROM login_limits WHERE expires<=?").bind(now),
+      db.prepare("DELETE FROM camera_pairing_codes WHERE expires_at<=?").bind(now),
     ]);
     return {
       removedSessions: sessionsRes.meta.changes,

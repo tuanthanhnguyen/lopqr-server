@@ -7,6 +7,7 @@ import {
   changeCameraRoom,
   deviceAccess,
   deviceBasePath,
+  deviceClaim,
   deviceIssue,
   deviceScan,
   deviceScanBatch,
@@ -42,14 +43,24 @@ export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwn
     if(!db)throw new Error("DB binding unavailable");
     if (devicePath) {
       const route = url.pathname.slice(deviceBasePath.length);
-      if (route !== "/session" && route !== "/scans" && route !== "/scans/batch") {
+      if (route !== "/session" && route !== "/scans" && route !== "/scans/batch" && route !== "/claim") {
         throw deviceIssue("not_found", 404, "Unknown device route.");
       }
       if (req.method !== (route === "/session" ? "GET" : "POST")) {
         throw deviceIssue("method_not_allowed", 405, "Incorrect HTTP method.");
       }
-      const access = await deviceAccess(db, req);
       const telemetry = parseTelemetryHeaders(req, route === "/session" ? url : undefined);
+      if (route === "/claim") {
+        let body;
+        try {
+          body = await readBody(req, 1024);
+        } catch (error) {
+          if (!(error instanceof RequestIssue)) throw error;
+          throw deviceIssue("invalid_body", error.status, "Send an application/json object of at most 1024 bytes.");
+        }
+        return json(await deviceClaim(db, body, received, ip, telemetry));
+      }
+      const access = await deviceAccess(db, req);
       if (route === "/session") {
         const data = await deviceSession(db, access, received);
         await recordDeviceTelemetry(db, access.id, received, telemetry.pendingCount, telemetry.reviewCount);

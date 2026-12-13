@@ -21,6 +21,7 @@ const baseNavs=[
   {id:"history" as Page,slug:"lich-su",label:"Lịch buổi học",icon:History},
   {id:"cameras" as Page,slug:"camera-phong-hoc",label:"Camera phòng học",icon:Camera},
 ];
+const adminNavs=[...baseNavs,{id:"admin" as Page,slug:"quan-tri",label:"Quản trị hệ thống",icon:Shield}];
 const titles:Record<Page,string>={
   live:"Điểm danh trực tiếp",
   classes:"Lớp học của tôi",
@@ -137,7 +138,7 @@ function Notice({v,clear}:{v:Feedback;clear:()=>void}){
 }
 
 export default function Dashboard({username,role,onLogout,onExpired,sourceUrl}:{username:string;role:UserRole;onLogout:()=>void;onExpired:()=>void;sourceUrl?:string}) {
-  const navs=role==="admin"?[...baseNavs,{id:"admin" as Page,slug:"quan-tri",label:"Quản trị hệ thống",icon:Shield}]:baseNavs;
+  const navs=role==="admin"?adminNavs:baseNavs;
   const hashPage=useCallback(():Page=>navs.find(n=>"#"+n.slug===location.hash)?.id||"live",[navs]);
   const [page,setPage]=useState<Page>("live"),[mobile,setMobile]=useState(false),[dialog,setDialog]=useState<Dialog>(null);
   const [targetSession,setTargetSession]=useState<Session|null>(null);
@@ -148,11 +149,14 @@ export default function Dashboard({username,role,onLogout,onExpired,sourceUrl}:{
   const [closeSyncOverride,setCloseSyncOverride]=useState<CameraSyncInfo|null>(null);
   const [deleting,setDeleting]=useState(false),[deleteError,setDeleteError]=useState("");
   const [now,setNow]=useState(0);
-  const selected=useRef({course:"",session:""}),version=useRef(0),offset=useRef(0),dataRef=useRef<Snapshot|null>(null);
+  const selected=useRef({course:"",session:""}),version=useRef(0),offset=useRef(0),dataRef=useRef<Snapshot|null>(null),inFlight=useRef(false);
   const timer=useRef<ReturnType<typeof setTimeout>|null>(null);
 
   const refresh=useCallback(async (course=selected.current.course,session=selected.current.session,jump=false)=>{
-    const v=++version.current;if(jump){selected.current={course,session};setSwitching(true);setFeedback(null);}
+    if(!jump && inFlight.current)return;
+    const v=++version.current;
+    inFlight.current=true;
+    if(jump){selected.current={course,session};setSwitching(true);setFeedback(null);}
     const params=new URLSearchParams();if(course)params.set("course",course);if(session)params.set("session",session);
     try{
       const t=performance.now(),snap=await api<Snapshot>(path+"?"+params);
@@ -162,7 +166,7 @@ export default function Dashboard({username,role,onLogout,onExpired,sourceUrl}:{
       try{if(snap.courseId)localStorage.setItem("lopqr.active-course",snap.courseId);else localStorage.removeItem("lopqr.active-course");}catch{}
       dataRef.current=snap;setData(snap);setLoadError(null);
     }catch(e){if(v===version.current){setLoadError(e as ApiError);if((e as ApiError).status===401)onExpired();}}
-    finally{if(v===version.current)setSwitching(false);}
+    finally{if(v===version.current){inFlight.current=false;setSwitching(false);}}
   },[onExpired]);
 
   useEffect(()=>{

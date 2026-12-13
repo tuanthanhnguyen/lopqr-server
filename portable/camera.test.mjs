@@ -413,3 +413,85 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     db.close();
   }
 });
+
+test("quick pairing codes: claim, single-use replay, expected_room_id guard, invalidation, and room deletion", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    const teacher = client(db);
+    const esp = client(db);
+    const password = "sample test phrase for quick pairing";
+    await success(teacher("/api/account", { action: "register", username: "pair.owner", password }));
+
+    const { roomId: roomA } = await success(teacher(admin, { action: "create", label: "D9-301" }));
+    const { roomId: roomB } = await success(teacher(admin, { action: "create", label: "D9-302" }));
+
+    // Issue initial permanent token for Room A; creating a quick-pairing code does not revoke it until claimed.
+    const { token: initialToken } = await success(teacher(admin, { action: "issue", roomId: roomA, revision: 0 }));
+
+    // Invalid config validation.
+    const badCfg = await teacher(admin, { action: "pair", roomId: roomA, revision: 1, config: { flash: 999 } });
+    assert.equal(badCfg.status, 400);
+
+    // Optimistic lock check.
+    const stalePair = await teacher(admin, { action: "pair", roomId: roomA, revision: 0 });
+    assert.equal(stalePair.status, 409);
+
+    const paired = await success(teacher(admin, {
+      action: "pair",
+      roomId: roomA,
+      revision: 1,
+      config: { flash: 64, vflip: 1, hmirror: 0, cd: 2000, ntp: "time.google.com" },
+    }));
+    assert.match(paired.code, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{16}$/);
+    assert.ok(paired.expiresAt > Date.now());
+    assert.deepEqual(paired.config, { flash: 64, vflip: 1, hmirror: 0, cd: 2000, ntp: "time.google.com" });
+
+    // Existing token still works before claim completes.
+    assert.equal((await esp(devices + "/session", null, initialToken)).status, 200);
+
+    // Malformed code rejected with 400.
+    const badCode = await esp(devices + "/claim", { code: "BAD" });
+    assert.equal(badCode.status, 400);
+    assert.equal(badCode.body.code, "invalid_pairing_code");
+
+    // Wrong expected_room_id fails with 409 room_mismatch and does NOT consume the pairing code.
+    const mismatch = await esp(devices + "/claim", { code: paired.code, expected_room_id: roomB });
+    assert.equal(mismatch.status, 409);
+    assert.equal(mismatch.body.code, "room_mismatch");
+
+    // Valid claim exchanges code for a fresh permanent token, rotates old token, returns config, and records telemetry.
+    const claimed = await success(esp(devices + "/claim", {
+      code: paired.code.toLowerCase(),
+      expected_room_id: roomA,
+    }, null, { "X-Device-Queue": "0", "X-Device-Review": "0" }));
+    assert.match(claimed.token, /^lqr_cam_[a-f0-9]{64}$/);
+    assert.notEqual(claimed.token, initialToken);
+    assert.equal(claimed.room.id, roomA);
+    assert.equal(claimed.room.label, "D9-301");
+    assert.equal(claimed.mode, "room_schedule");
+    assert.deepEqual(claimed.config, { flash: 64, vflip: 1, hmirror: 0, cd: 2000, ntp: "time.google.com" });
+
+    // Old token is now invalidated; new token works; replaying the pairing code fails with 401.
+    assert.equal((await esp(devices + "/session", null, initialToken)).status, 401);
+    assert.equal((await esp(devices + "/session", null, claimed.token)).status, 200);
+    const replay = await esp(devices + "/claim", { code: paired.code });
+    assert.equal(replay.status, 401);
+    assert.equal(replay.body.code, "invalid_pairing_code");
+
+    const roomsAfterClaim = await success(teacher(admin));
+    const roomARow = roomsAfterClaim.rooms.find(r => r.id === roomA);
+    assert.equal(roomARow.pendingCount, 0);
+    assert.equal(roomARow.reviewCount, 0);
+    assert.ok(roomARow.lastCleanAt > 0);
+
+    // Revoking room access invalidates any pending unconsumed pairing code, and deleting a room with an active pairing code succeeds.
+    const paired2 = await success(teacher(admin, { action: "pair", roomId: roomA, revision: roomARow.revision }));
+    await success(teacher(admin, { action: "revoke", roomId: roomA, revision: roomARow.revision }));
+    assert.equal((await esp(devices + "/claim", { code: paired2.code })).status, 401);
+
+    await success(teacher(admin, { action: "pair", roomId: roomB, revision: 0 }));
+    await success(teacher(admin, { action: "delete", roomId: roomB }));
+  } finally {
+    db.close();
+  }
+});

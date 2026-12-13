@@ -2,11 +2,14 @@ import type { Member } from "./attendance-types";
 import { date,preciseTime } from "./clock";
 
 type PixelData={data:string};
-type Generator = { addData(s:string):void; make():void; getModuleCount():number; isDark(row:number,col:number):boolean };
+type QrMode = "Numeric" | "Alphanumeric" | "Byte" | "Kanji";
+type QrEcc = "L" | "M" | "Q" | "H";
+export type QrOptions = { ecc?: QrEcc; mode?: QrMode; dark?: string };
+type Generator = { addData(s:string,mode?:QrMode):void; make():void; getModuleCount():number; isDark(row:number,col:number):boolean };
 declare global {
   interface Window {
     jsQR?:(data:Uint8ClampedArray,width:number,height:number,options?:{inversionAttempts:string})=>PixelData|null;
-    qrcode?:(n:number,level:string)=>Generator;
+    qrcode?:(n:number,level:QrEcc)=>Generator;
     readXlsxFile?:(f:File)=>Promise<unknown[][]>;
   }
 }
@@ -19,14 +22,19 @@ export function script(src:string) {
   }));
   return loading.get(src)!;
 }
-export async function qrImage(id:string) {
+export async function qrImageInfo(id:string,opts?:QrOptions):Promise<{url:string;modules:number;version:number}> {
   await script("/vendor/qrcode.js");
-  const q=window.qrcode!(0,"M"); q.addData(id); q.make();
+  const ecc:QrEcc=opts?.ecc??"M";
+  const mode:QrMode=opts?.mode??(/^[0-9A-Z $%*+\-./:]+$/.test(id)?"Alphanumeric":"Byte");
+  const q=window.qrcode!(0,ecc); q.addData(id,mode); q.make();
   const n=q.getModuleCount(),unit=12;
   const canvas=document.createElement("canvas"); canvas.width=canvas.height=(n+8)*unit;
-  const ctx=canvas.getContext("2d")!; ctx.fillStyle="#ffffff"; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.fillStyle="#151528";
+  const ctx=canvas.getContext("2d")!; ctx.fillStyle="#ffffff"; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.fillStyle=opts?.dark??"#151528";
   for(let y=0;y<n;y++)for(let x=0;x<n;x++)if(q.isDark(y,x))ctx.fillRect((x+4)*unit,(y+4)*unit,unit,unit);
-  return canvas.toDataURL("image/png");
+  return {url:canvas.toDataURL("image/png"),modules:n,version:Math.round((n-17)/4)};
+}
+export async function qrImage(id:string,opts?:QrOptions) {
+  return (await qrImageInfo(id,opts)).url;
 }
 export class ApiError extends Error {
   constructor(message:string, public status:number,public detail:{kind?:string;member?:Member}={}) {super(message);}

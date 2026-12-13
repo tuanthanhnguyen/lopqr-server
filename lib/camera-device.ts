@@ -4,6 +4,17 @@ import { cleanMssv, validMssv } from "./roster";
 export const deviceBasePath = "/api/v1/device";
 const maxDelayMs = 24 * 60 * 60 * 1000;
 const futureToleranceMs = 2000;
+const pairAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const pairCodeRegex = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{16}$/;
+const pairCodeTtlMs = 10 * 60 * 1000;
+
+export type DeviceSetupConfig = {
+  flash?: number;
+  vflip?: 0 | 1;
+  hmirror?: 0 | 1;
+  cd?: number;
+  ntp?: string;
+};
 
 export type RoomScheduleItem = {
   id: string;
@@ -78,8 +89,50 @@ type BatchResultItem =
       code: string;
       error: string;
     };
-type Access = { id: string; hash: string };
+type Access = { id: string; label: string; hash: string };
 type Input = Record<string, unknown>;
+
+function parseFlag01(raw: unknown, field: string): 0 | 1 {
+  if (raw === true || raw === 1) return 1;
+  if (raw === false || raw === 0) return 0;
+  throw new RequestIssue(`Giá trị ${field} không hợp lệ (chỉ nhận 0 hoặc 1).`);
+}
+
+function parseDeviceSetupConfig(raw: unknown): DeviceSetupConfig | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new RequestIssue("Cấu hình thiết bị không hợp lệ.");
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: DeviceSetupConfig = {};
+  if (obj.flash !== undefined && obj.flash !== null && obj.flash !== "") {
+    if (typeof obj.flash !== "number" || !Number.isSafeInteger(obj.flash) || obj.flash < 0 || obj.flash > 255) {
+      throw new RequestIssue("Độ sáng đèn Flash cần là số nguyên từ 0 đến 255.");
+    }
+    out.flash = obj.flash;
+  }
+  if (obj.vflip !== undefined && obj.vflip !== null) {
+    out.vflip = parseFlag01(obj.vflip, "vflip");
+  }
+  if (obj.hmirror !== undefined && obj.hmirror !== null) {
+    out.hmirror = parseFlag01(obj.hmirror, "hmirror");
+  }
+  if (obj.cd !== undefined && obj.cd !== null && obj.cd !== "") {
+    if (typeof obj.cd !== "number" || !Number.isSafeInteger(obj.cd) || obj.cd < 500 || obj.cd > 30000) {
+      throw new RequestIssue("Thời gian chống quét trùng (cd) cần từ 500 đến 30000 ms.");
+    }
+    out.cd = obj.cd;
+  }
+  if (obj.ntp !== undefined && obj.ntp !== null && obj.ntp !== "") {
+    if (typeof obj.ntp !== "string") throw new RequestIssue("Máy chủ NTP không hợp lệ.");
+    const ntp = obj.ntp.trim();
+    if (!ntp || ntp.length > 64 || /\s/.test(ntp)) {
+      throw new RequestIssue("Máy chủ NTP cần dài 1–64 ký tự và không chứa khoảng trắng.");
+    }
+    out.ntp = ntp;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
 
 async function tokenHash(token: string) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
@@ -121,21 +174,14 @@ export async function recordDeviceTelemetry(
   pendingCount: number | null,
   reviewCount: number | null
 ) {
-  const current = await db.prepare(
-    'SELECT pending_count AS "pendingCount",review_count AS "reviewCount" FROM camera_rooms WHERE id=?'
-  ).bind(roomId).first<{ pendingCount: number | null; reviewCount: number | null }>();
-  if (!current) return;
-  const nextPending = pendingCount !== null ? pendingCount : current.pendingCount;
-  const nextReview = reviewCount !== null ? reviewCount : current.reviewCount;
-  if (nextPending === 0 && nextReview === 0) {
-    await db.prepare(
-      "UPDATE camera_rooms SET last_seen_at=?,pending_count=?,review_count=?,last_clean_at=? WHERE id=?"
-    ).bind(received, nextPending, nextReview, received, roomId).run();
-  } else {
-    await db.prepare(
-      "UPDATE camera_rooms SET last_seen_at=?,pending_count=?,review_count=? WHERE id=?"
-    ).bind(received, nextPending, nextReview, roomId).run();
-  }
+  await db.prepare(
+    "UPDATE camera_rooms SET " +
+    "last_seen_at=?," +
+    "pending_count=COALESCE(CAST(? AS INTEGER),pending_count)," +
+    "review_count=COALESCE(CAST(? AS INTEGER),review_count)," +
+    "last_clean_at=CASE WHEN COALESCE(CAST(? AS INTEGER),pending_count)=0 AND COALESCE(CAST(? AS INTEGER),review_count)=0 THEN ? ELSE last_clean_at END " +
+    "WHERE id=?"
+  ).bind(received, pendingCount, reviewCount, pendingCount, reviewCount, received, roomId).run();
 }
 
 export async function cameraRooms(db: D1Database, owner: string, now = Date.now(), isAdmin = false) {
@@ -223,6 +269,7 @@ export async function deleteRoomData(db: D1Database, roomId: string) {
     db.prepare("UPDATE sessions SET room_id=NULL WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_room_sessions WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_scan_events WHERE room_id=?").bind(roomId),
+    db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_rooms WHERE id=?").bind(roomId),
   ]);
   return { deleted: roomId, detachedSessions };
@@ -240,7 +287,7 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
   }
 
   const id = typeof body.roomId === "string" ? body.roomId : "";
-  const existing = await db.prepare("SELECT id,owner,label FROM camera_rooms WHERE id=?").bind(id).first<{ id: string; owner: string; label: string }>();
+  const existing = await db.prepare("SELECT id,owner,label,revision FROM camera_rooms WHERE id=?").bind(id).first<{ id: string; owner: string; label: string; revision: number }>();
   if (!existing) {
     throw new RequestIssue("Không tìm thấy phòng học.", 404);
   }
@@ -284,6 +331,26 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
     return { roomId: id, sessionId };
   }
 
+  if (body.action === "pair") {
+    if (typeof body.revision !== "number" || !Number.isSafeInteger(body.revision)) {
+      throw new RequestIssue("Hãy tải lại danh sách phòng.");
+    }
+    if (existing.revision !== body.revision) {
+      throw new RequestIssue("Mã truy cập đã thay đổi. Hãy tải lại danh sách phòng.", 409);
+    }
+    const config = parseDeviceSetupConfig(body.config);
+    const code = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => pairAlphabet[byte & 31]).join("");
+    const codeHash = await tokenHash(code);
+    const expiresAt = now + pairCodeTtlMs;
+    await db.batch([
+      db.prepare("DELETE FROM camera_pairing_codes WHERE expires_at<=?").bind(now),
+      db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=?").bind(id),
+      db.prepare("INSERT INTO camera_pairing_codes(code_hash,room_id,config_json,created_at,expires_at) VALUES(?,?,?,?,?)")
+        .bind(codeHash, id, config ? JSON.stringify(config) : null, now, expiresAt),
+    ]);
+    return { roomId: id, code, expiresAt, ...(config ? { config } : {}) };
+  }
+
   if (body.action !== "issue" && body.action !== "revoke") throw new RequestIssue("Thao tác không hợp lệ.");
   if (typeof body.revision !== "number" || !Number.isSafeInteger(body.revision)) {
     throw new RequestIssue("Hãy tải lại danh sách phòng.");
@@ -292,9 +359,12 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
     ? "lqr_cam_" + Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("")
     : null;
   const hash = token ? await tokenHash(token) : null;
-  const result = await db.prepare(
-    "UPDATE camera_rooms SET token_hash=?,token_issued=?,revision=revision+1 WHERE id=? AND revision=?"
-  ).bind(hash, token ? now : null, id, body.revision).run();
+  const [, result] = await db.batch([
+    db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=? AND EXISTS (SELECT 1 FROM camera_rooms WHERE id=? AND revision=?)")
+      .bind(id, id, body.revision),
+    db.prepare("UPDATE camera_rooms SET token_hash=?,token_issued=?,revision=revision+1 WHERE id=? AND revision=?")
+      .bind(hash, token ? now : null, id, body.revision),
+  ]);
   if (!result.meta.changes) throw new RequestIssue("Mã truy cập đã thay đổi. Hãy tải lại danh sách phòng.", 409);
   return token ? { roomId: id, token } : { roomId: id };
 }
@@ -307,23 +377,18 @@ export async function deviceAccess(db: D1Database, req: Request): Promise<Access
   const match = /^Bearer (lqr_cam_[a-f0-9]{64})$/i.exec(req.headers.get("Authorization") ?? "");
   if (!match) throw invalidToken();
   const hash = await tokenHash(match[1]);
-  const room = await db.prepare("SELECT id FROM camera_rooms WHERE token_hash=?").bind(hash).first<{ id: string }>();
+  const room = await db.prepare("SELECT id,label FROM camera_rooms WHERE token_hash=?").bind(hash).first<{ id: string; label: string }>();
   if (!room) throw invalidToken();
-  return { id: room.id, hash };
+  return { id: room.id, label: room.label, hash };
 }
 
 export async function deviceSession(db: D1Database, access: Access, now: number) {
-  const room = await db.prepare(
-    "SELECT id,label FROM camera_rooms WHERE id=? AND token_hash=?"
-  ).bind(access.id, access.hash).first<{ id: string; label: string }>();
-  if (!room) throw invalidToken();
-
   let active = await db.prepare(
     "SELECT s.id,c.code AS course_code,s.starts AS opens_at_ms,s.late AS late_at_ms,s.closes_at AS closes_at_ms " +
     "FROM sessions s JOIN courses c ON c.id=s.course_id " +
     "WHERE s.room_id=? AND s.closed IS NULL AND (s.closes_at IS NULL OR s.closes_at>?) AND s.starts<=? " +
     "ORDER BY s.starts DESC,s.id ASC LIMIT 1"
-  ).bind(room.id, now, now).first<RoomSessionRow>();
+  ).bind(access.id, now, now).first<RoomSessionRow>();
 
   let state: "open" | "scheduled" = "open";
   if (!active) {
@@ -332,12 +397,12 @@ export async function deviceSession(db: D1Database, access: Access, now: number)
       "FROM sessions s JOIN courses c ON c.id=s.course_id " +
       "WHERE s.room_id=? AND s.closed IS NULL AND (s.closes_at IS NULL OR s.closes_at>?) AND s.starts>? " +
       "ORDER BY s.starts ASC,s.id ASC LIMIT 1"
-    ).bind(room.id, now, now).first<RoomSessionRow>();
+    ).bind(access.id, now, now).first<RoomSessionRow>();
     state = "scheduled";
   }
 
   return {
-    room: { id: room.id, label: room.label },
+    room: { id: access.id, label: access.label },
     server_time_ms: now,
     max_delay_ms: maxDelayMs,
     mode: "room_schedule",
@@ -349,6 +414,94 @@ export async function deviceSession(db: D1Database, access: Access, now: number)
       ...(active.closes_at_ms !== null ? { closes_at_ms: active.closes_at_ms } : {}),
       state,
     },
+  };
+}
+
+export async function deviceClaim(
+  db: D1Database,
+  body: Input,
+  received: number,
+  ip: string,
+  telemetry?: DeviceTelemetry
+) {
+  const span = 10 * 60 * 1000;
+  const bucket = "device-claim:" + await tokenHash(ip) + ":" + Math.floor(received / span);
+  const limitRow = await db.prepare(
+    "INSERT INTO login_limits (bucket, attempts, expires) VALUES(?,1,?) " +
+    "ON CONFLICT(bucket) DO UPDATE SET attempts=login_limits.attempts+1 RETURNING attempts"
+  ).bind(bucket, received + span).first<{ attempts: number }>();
+  if (!limitRow || limitRow.attempts > 30) {
+    throw deviceIssue("rate_limited", 429, "Too many pairing attempts. Try again later.");
+  }
+
+  const rawCode = typeof body.code === "string" ? body.code.trim().toUpperCase() : "";
+  if (!pairCodeRegex.test(rawCode)) {
+    throw deviceIssue("invalid_pairing_code", 400, "Provide a valid 16-character pairing code.");
+  }
+
+  const rawExpected = body.expected_room_id;
+  let expectedRoomId: string | null = null;
+  if (rawExpected !== undefined && rawExpected !== null && rawExpected !== "") {
+    if (typeof rawExpected !== "string" || rawExpected.length > 128) {
+      throw deviceIssue("invalid_pairing_code", 400, "Invalid expected_room_id.");
+    }
+    expectedRoomId = rawExpected;
+  }
+
+  const codeHash = await tokenHash(rawCode);
+  const row = await db.prepare(
+    "SELECT p.room_id,p.config_json,p.expires_at,p.consumed_at,r.label " +
+    "FROM camera_pairing_codes p JOIN camera_rooms r ON r.id=p.room_id " +
+    "WHERE p.code_hash=?"
+  ).bind(codeHash).first<{
+    room_id: string;
+    config_json: string | null;
+    expires_at: number;
+    consumed_at: number | null;
+    label: string;
+  }>();
+
+  if (!row || row.consumed_at !== null || row.expires_at <= received) {
+    throw deviceIssue("invalid_pairing_code", 401, "Pairing code is invalid or expired.");
+  }
+
+  if (expectedRoomId && row.room_id !== expectedRoomId) {
+    throw deviceIssue("room_mismatch", 409, "Pairing code belongs to a different classroom.");
+  }
+
+  const token = "lqr_cam_" + Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+  const hash = await tokenHash(token);
+
+  const [consumeRes, roomRes] = await db.batch([
+    db.prepare(
+      "UPDATE camera_pairing_codes SET consumed_at=? WHERE code_hash=? AND consumed_at IS NULL AND expires_at>?"
+    ).bind(received, codeHash, received),
+    db.prepare(
+      "UPDATE camera_rooms SET token_hash=?,token_issued=?,revision=revision+1 WHERE id=? " +
+      "AND EXISTS (SELECT 1 FROM camera_pairing_codes WHERE code_hash=? AND consumed_at=?)"
+    ).bind(hash, received, row.room_id, codeHash, received),
+  ]);
+
+  if (!consumeRes.meta.changes || !roomRes.meta.changes) {
+    throw deviceIssue("invalid_pairing_code", 401, "Pairing code is invalid or expired.");
+  }
+
+  const sessionData = await deviceSession(db, { id: row.room_id, label: row.label, hash }, received);
+  await recordDeviceTelemetry(db, row.room_id, received, telemetry?.pendingCount ?? null, telemetry?.reviewCount ?? null);
+
+  let config: DeviceSetupConfig | null = null;
+  if (row.config_json) {
+    try {
+      config = JSON.parse(row.config_json) as DeviceSetupConfig;
+    } catch {
+      config = null;
+    }
+  }
+
+  return {
+    ...sessionData,
+    token,
+    ...(config ? { config } : {}),
   };
 }
 
