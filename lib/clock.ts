@@ -30,6 +30,14 @@ export type CameraRoomSyncFields = {
   reviewCount: number | null;
 };
 
+export function isCameraOnline(
+  room: { issuedAt?: number | null; lastSeenAt: number | null } | null | undefined,
+  now: number
+): boolean {
+  if (!room || now <= 0 || room.issuedAt === null || room.lastSeenAt === null) return false;
+  return (now - room.lastSeenAt) <= CAMERA_STALE_MS;
+}
+
 export function computeCameraSync(
   room: CameraRoomSyncFields | null,
   session: { starts: number; closed: number | null; closesAt?: number | null },
@@ -38,7 +46,9 @@ export function computeCameraSync(
   if (!room) return null;
   const p = phase(session, now);
   const end = effectiveClose(session);
+  const online = isCameraOnline(room, now);
   const base = {
+    online,
     lastSeenAt: room.lastSeenAt,
     lastCleanAt: room.lastCleanAt,
     pendingCount: room.pendingCount,

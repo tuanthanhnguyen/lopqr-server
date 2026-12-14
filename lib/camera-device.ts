@@ -1,4 +1,5 @@
 import { RequestIssue } from "./attendance-server";
+import { isCameraOnline } from "./clock";
 import { cleanMssv, validMssv } from "./roster";
 
 export const deviceBasePath = "/api/v1/device";
@@ -45,6 +46,7 @@ export type CameraRoom = {
   canDelete: boolean;
   issuedAt: number | null;
   revision: number;
+  online: boolean;
   lastSeenAt: number | null;
   lastCleanAt: number | null;
   pendingCount: number | null;
@@ -316,6 +318,7 @@ export async function cameraRooms(db: D1Database, owner: string, now = Date.now(
       canDelete: isAdmin || r.owner === owner,
       issuedAt: r.issuedAt,
       revision: r.revision,
+      online: isCameraOnline({ issuedAt: r.issuedAt, lastSeenAt: r.lastSeenAt }, now),
       lastSeenAt: r.lastSeenAt,
       lastCleanAt: r.lastCleanAt,
       pendingCount: r.pendingCount,

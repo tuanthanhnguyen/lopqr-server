@@ -1,5 +1,5 @@
 import type { Course, Session, SessionHours, Student, Member, Snapshot, RoomSummary, CameraSyncInfo } from "./attendance-types";
-import { effectiveClose, phase, computeCameraSync } from "./clock";
+import { effectiveClose, phase, computeCameraSync, isCameraOnline } from "./clock";
 import type { CameraRoomSyncFields } from "./clock";
 import { validateRoster, resolveQr, cleanMssv, validMssv } from "./roster";
 
@@ -162,12 +162,16 @@ export async function snapshot(db: D1Database, owner: string, wantedCourse: stri
   const now = Date.now();
   const courseQuery = db.prepare("SELECT c.id,c.code,c.title,c.sample,c.created,(SELECT COUNT(*) FROM students s WHERE s.course_id=c.id) AS size FROM courses c WHERE owner=? ORDER BY c.sample,c.created DESC").bind(owner);
   const courses = (await courseQuery.all<Course>()).results;
-  const rooms = (await db.prepare(
+  const roomRows = (await db.prepare(
     'SELECT id,label,token_issued AS "issuedAt",revision,' +
     'last_seen_at AS "lastSeenAt",last_clean_at AS "lastCleanAt",' +
     'pending_count AS "pendingCount",review_count AS "reviewCount" ' +
     'FROM camera_rooms ORDER BY LOWER(label),id'
-  ).all<RoomSummary>()).results;
+  ).all<Omit<RoomSummary, "online">>()).results;
+  const rooms: RoomSummary[] = roomRows.map(r => ({
+    ...r,
+    online: isCameraOnline(r, now),
+  }));
   if (!courses.length) {
     return { courses: [], sessions: [], rooms, courseId: null, sessionId: null, students: [], members: [], now };
   }

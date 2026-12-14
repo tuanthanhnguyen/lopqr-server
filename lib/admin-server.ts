@@ -3,7 +3,7 @@ import { createPasswordDigest, parseAdminUsernames } from "./accounts";
 import { RequestIssue } from "./attendance-server";
 import type { UserRole } from "./attendance-types";
 import { deleteRoomData } from "./camera-device";
-import { effectiveClose } from "./clock";
+import { effectiveClose, isCameraOnline } from "./clock";
 
 export type AdminAccountRow = {
   username: string;
@@ -33,6 +33,7 @@ export type AdminRoomRow = {
   ownerUsername: string | null;
   issuedAt: number | null;
   revision: number;
+  online: boolean;
   lastSeenAt: number | null;
   lastCleanAt: number | null;
   pendingCount: number | null;
@@ -145,7 +146,7 @@ export async function adminOverview(db: D1Database, now = Date.now(), adminEnv?:
     sample: Boolean(c.sample),
   }));
 
-  const rooms = (await db.prepare(
+  const roomRows = (await db.prepare(
     'SELECT r.id, r.label, a.username AS "ownerUsername", r.token_issued AS "issuedAt", r.revision,' +
     'r.last_seen_at AS "lastSeenAt", r.last_clean_at AS "lastCleanAt",' +
     'r.pending_count AS "pendingCount", r.review_count AS "reviewCount",' +
@@ -153,7 +154,12 @@ export async function adminOverview(db: D1Database, now = Date.now(), adminEnv?:
     '(SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.closed IS NULL AND (s.closes_at IS NULL OR s.closes_at > ?)) AS "activeSessions" ' +
     "FROM camera_rooms r LEFT JOIN instructor_accounts a ON a.owner = r.owner " +
     "ORDER BY LOWER(r.label), r.id"
-  ).bind(now).all<AdminRoomRow>()).results;
+  ).bind(now).all<Omit<AdminRoomRow, "online">>()).results;
+
+  const rooms: AdminRoomRow[] = roomRows.map(r => ({
+    ...r,
+    online: isCameraOnline(r, now),
+  }));
 
   const sessionRows = (await db.prepare(
     'SELECT s.id, s.course_id AS "courseId", c.code AS "courseCode", a.username AS "ownerUsername",' +

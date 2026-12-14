@@ -3,7 +3,7 @@ import { useEffect,useRef,useState, type FormEvent } from "react";
 import { AlertCircle, CalendarClock, Clock3, DoorOpen, Download, FileSpreadsheet, Plus, QrCode, Repeat, Upload, UsersRound } from "lucide-react";
 import { Modal } from "./ui";
 import { script,qrImage,downloadCsv } from "../../lib/browser-tools";
-import { date,formTime,fromForm,time } from "../../lib/clock";
+import { date,formTime,fromForm,isCameraOnline,time } from "../../lib/clock";
 import { validateRoster,rowsToRoster,splitTable } from "../../lib/roster";
 import type { Course,RoomSummary,Session,SessionHours,Student } from "../../lib/attendance-types";
 
@@ -124,7 +124,7 @@ function fmtMoment(ms:number,baseDate:string) {
   return d===baseDate?time(ms):time(ms)+" ("+d+")";
 }
 
-function ScheduleFields({draft,set,rooms,showRepeat,isEdit}:{draft:ScheduleDraft;set:(v:ScheduleDraft)=>void;rooms:RoomSummary[];showRepeat:boolean;isEdit:boolean}) {
+function ScheduleFields({draft,set,rooms,now,showRepeat,isEdit}:{draft:ScheduleDraft;set:(v:ScheduleDraft)=>void;rooms:RoomSummary[];now:number;showRepeat:boolean;isEdit:boolean}) {
   const calc=computeSchedule(draft,showRepeat,isEdit);
   const baseDate=calc.classStartMs&&Number.isFinite(calc.classStartMs)?date(calc.classStartMs):"";
   const repeatCount=Number(draft.repeatWeeks);
@@ -136,7 +136,7 @@ function ScheduleFields({draft,set,rooms,showRepeat,isEdit}:{draft:ScheduleDraft
       <label className="field">Phòng học
         <select value={draft.roomId} onChange={e=>set({...draft,roomId:e.target.value})}>
           <option value="">Không gắn phòng (chỉ webcam)</option>
-          {rooms.map(r=><option key={r.id} value={r.id}>{r.label}{r.issuedAt!==null?" · Đã ghép camera":""}</option>)}
+          {rooms.map(r=><option key={r.id} value={r.id}>{r.label}{r.issuedAt===null?" · Chưa ghép camera":(now>0?isCameraOnline(r,now):r.online)?" · Camera Online":" · Camera Offline"}</option>)}
         </select>
       </label>
       <label className="field">{isEdit?"Mốc giờ lớp (GMT+7)":"Giờ bắt đầu lớp (GMT+7)"}
@@ -216,7 +216,7 @@ export function CourseForm({type,course,session,rooms,now,submit,onClose}:{type:
     {(type==="create"||type==="import")&&<div className="form-section">{type==="create"&&<h3><FileSpreadsheet size={17}/>Danh sách sinh viên</h3>}{type==="import"&&<p className="field-hint">MSSV đã có sẽ được giữ nguyên. Sinh viên mới sẽ được thêm vào các buổi đang mở hoặc sắp diễn ra.</p>}
     <RosterEditor onChange={(r,err)=>{setStudents(r);setRosterError(err);setError("");}}/></div>}
     {type==="create"&&<label className="check-line"><input type="checkbox" checked={startSession} onChange={e=>setStartSession(e.target.checked)}/><CalendarClock size={17}/>Lên lịch buổi điểm danh đầu tiên</label>}
-    {showSchedule&&<ScheduleFields draft={draft} set={setDraft} rooms={rooms} showRepeat={showRepeat} isEdit={type==="edit"}/>}
+    {showSchedule&&<ScheduleFields draft={draft} set={setDraft} rooms={rooms} now={now} showRepeat={showRepeat} isEdit={type==="edit"}/>}
     <FormError error={error}/></div><Footer busy={busy} onClose={close} action={actionLabel}/></form></Modal>;
 }
 

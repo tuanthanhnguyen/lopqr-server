@@ -4,9 +4,9 @@ import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, BookOpen, CalendarClock, Camera, KeyRound, LogOut, RefreshCw, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Trash2, Users } from "lucide-react";
 import type { AdminAccountRow, AdminCourseRow, AdminOverview, AdminRoomRow, AdminSessionRow } from "../../lib/admin-server";
 import { ApiError, api } from "../../lib/browser-tools";
-import { date, effectiveClose, phase, time } from "../../lib/clock";
+import { date, effectiveClose, isCameraOnline, phase, time } from "../../lib/clock";
 import { folded } from "../../lib/roster";
-import { LiveBadge, Modal, RoleBadge } from "./ui";
+import { CameraOnlineBadge, LiveBadge, Modal, RoleBadge, RoomSyncBadge } from "./ui";
 
 const adminApi = "/api/admin";
 type Tab = "accounts" | "courses" | "rooms" | "sessions";
@@ -90,11 +90,12 @@ export default function SysadminPanel({
   const sessions = (overview?.sessions ?? []).filter(s => folded([s.courseCode, s.ownerUsername || "", s.roomLabel || ""].join(" ")).includes(q));
 
   const stats = overview?.stats;
+  const onlineRooms = (overview?.rooms ?? []).filter(r => now > 0 ? isCameraOnline(r, now) : r.online).length;
   const kpis = stats ? [
     { name: "Tài khoản", value: stats.accounts, sub: stats.admins + " quản trị viên", icon: Users, theme: "violet" },
     { name: "Lớp học", value: stats.courses, sub: stats.sampleCourses > 0 ? stats.sampleCourses + " lớp mẫu" : "Không còn lớp mẫu", icon: BookOpen, theme: stats.sampleCourses > 0 ? "amber" : "green" },
     { name: "Buổi học", value: stats.sessions, sub: stats.activeSessions + " đang hoạt động", icon: CalendarClock, theme: "green" },
-    { name: "Phòng camera", value: stats.rooms, sub: stats.pairedRooms + " đã ghép mã", icon: Camera, theme: "slate" },
+    { name: "Phòng camera", value: stats.rooms, sub: onlineRooms + " online · " + stats.pairedRooms + " đã ghép", icon: Camera, theme: "slate" },
   ] : [];
 
   return <div className="admin-shell">
@@ -220,12 +221,12 @@ export default function SysadminPanel({
 
       {tab === "rooms" && <div className="table-scroll">
         <table>
-          <thead><tr><th>Phòng học</th><th>Người tạo</th><th>Camera</th><th>Kết nối cuối</th><th>Buổi gắn phòng</th><th></th></tr></thead>
+          <thead><tr><th>Phòng học</th><th>Người tạo</th><th>Trạng thái</th><th>Kết nối cuối</th><th>Buổi gắn phòng</th><th></th></tr></thead>
           <tbody>
             {rooms.map(r => <tr key={r.id}>
               <td><strong>{r.label}</strong></td>
               <td>{r.ownerUsername || <span className="muted">—</span>}</td>
-              <td>{r.issuedAt !== null ? <span className="pill sync-clean">Đã cấp mã</span> : <span className="pill sync-warn">Chưa cấp</span>}</td>
+              <td><div className="status-badges"><CameraOnlineBadge room={r} now={now} roomLabel={r.label} />{r.issuedAt !== null && <RoomSyncBadge room={r} />}</div></td>
               <td className="number-cell">{r.lastSeenAt ? date(r.lastSeenAt) + " " + time(r.lastSeenAt) : "—"}</td>
               <td className="number-cell">{r.totalSessions} ({r.activeSessions} mở)</td>
               <td><div className="row-actions">

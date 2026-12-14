@@ -2,14 +2,14 @@
 import { useCallback,useEffect,useRef,useState } from "react";
 import { AlertCircle, BookOpen, BookOpenText, CalendarClock, CalendarDays, Camera, ChevronRight, ChevronsUpDown, CircleCheck, CircleHelp, Clock3, DoorClosed, DoorOpen, GraduationCap, History, Menu, LogOut, Code2, PanelLeft, Pencil, Plus, QrCode, ScanLine, Shield, Timer, Trash2, UserCheck, UsersRound, UserRoundMinus, X } from "lucide-react";
 import { ApiError,api } from "../../lib/browser-tools";
-import { date,effectiveClose,phase,time,preciseTime } from "../../lib/clock";
+import { computeCameraSync,date,effectiveClose,isCameraOnline,phase,time,preciseTime } from "../../lib/clock";
 import type { CameraSyncInfo,Course,Member,Session,Snapshot,Student,UserRole } from "../../lib/attendance-types";
 import CameraPanel from "./camera";
 import CameraDevices from "./camera-devices";
 import { CourseForm,ManualEntry,StudentQrModal } from "./forms";
 import SysadminPanel from "./sysadmin";
 import { ClassesView,HistoryView,AttendanceTable } from "./tables";
-import { LiveBadge,Modal,SyncBadge,ThemeToggle } from "./ui";
+import { CameraOnlineBadge,LiveBadge,Modal,SyncBadge,ThemeToggle } from "./ui";
 
 type Page="live"|"classes"|"history"|"cameras"|"admin";
 type Dialog="create"|"edit_course"|"delete_course"|"import"|"open"|"edit"|"close"|"delete"|"delete_student"|"student_qr"|"manual"|"help"|null;
@@ -43,12 +43,24 @@ function DesktopCalendar({now}:{now:number}) {
   return <div className="header-calendar"><CalendarDays size={16}/><span>{weekday}, {date(now)}</span><span className="clock-split"/><b>{time(now)}</b></div>;
 }
 
-function cacheWarningText(roomLabel:string|null,sync:CameraSyncInfo) {
+function cacheWarningText(roomLabel:string|null,sync:CameraSyncInfo,now:number) {
   const room=roomLabel||"học";
-  if(sync.state==="pending")return "Cảnh báo: Camera phòng "+room+" vẫn còn "+(sync.pendingCount??0)+" lượt quét chưa gửi lên máy chủ.";
-  if(sync.state==="review")return "Cảnh báo: Camera phòng "+room+" có "+(sync.reviewCount??0)+" lượt quét bị lỗi trong hàng đợi kiểm tra.";
-  if(sync.state==="stale")return "Cảnh báo: Chưa nhận được xác nhận bộ nhớ đệm sạch từ camera phòng "+room+" (thiết bị có thể đang ngoại tuyến). Lượt quét trước giờ đóng sẽ tự cập nhật khi camera trực tuyến lại.";
-  if(sync.state==="unpaired")return "Phòng "+room+" chưa được ghép mã truy cập camera.";
+  const review=sync.reviewCount??0;
+  const pending=sync.pendingCount??0;
+  if(sync.state==="review"||review>0) {
+    return pending>0
+      ?"Cảnh báo: Camera phòng "+room+" có "+review+" lượt lỗi và "+pending+" lượt chờ đồng bộ."
+      :"Cảnh báo: Camera phòng "+room+" có "+review+" lượt quét bị lỗi.";
+  }
+  if(sync.state==="pending")return "Cảnh báo: Camera phòng "+room+" còn "+pending+" lượt quét chưa đồng bộ.";
+  if(sync.state==="stale") {
+    const online=now>0?isCameraOnline({issuedAt:1,lastSeenAt:sync.lastSeenAt},now):sync.online;
+    if(!online) {
+      return "Camera phòng "+room+" đang Offline"+(sync.lastSeenAt!==null?" (lần cuối "+time(sync.lastSeenAt)+" "+date(sync.lastSeenAt)+")":"")+". Các lượt quét sẽ tự đồng bộ khi camera Online lại.";
+    }
+    return "Camera phòng "+room+" đang chờ xác nhận đồng bộ dữ liệu.";
+  }
+  if(sync.state==="unpaired")return "Phòng "+room+" chưa ghép camera.";
   return "";
 }
 
@@ -72,11 +84,12 @@ function OnboardingEmpty({onCreate,onCameras}:{onCreate:()=>void;onCameras:()=>v
   </section>;
 }
 
-function ClassPanel({course,courses,courseSessions,session,activeSession,now,select,selectSession,open,edit,close}:{
+function ClassPanel({course,courses,courseSessions,session,sessionSync,activeSession,now,select,selectSession,open,edit,close}:{
   course:Course;
   courses:Course[];
   courseSessions:Session[];
   session?:Session;
+  sessionSync?:CameraSyncInfo|null;
   activeSession?:Session;
   now:number;
   select:(id:string)=>void;
@@ -88,7 +101,7 @@ function ClassPanel({course,courses,courseSessions,session,activeSession,now,sel
   const isClosed=!!session&&phase(session,now)==="closed";
   const closeAt=session?effectiveClose(session):null;
   const anotherSession=isClosed && activeSession!=null;
-  return <section className="panel session-card"><div className="panel-head"><h2><CalendarClock/>{isClosed?"Thông tin buổi học":"Buổi học hiện tại"}</h2>{session&&<div className="badge-group"><LiveBadge session={session} now={now}/><SyncBadge sync={session.cameraSync}/></div>}</div>
+  return <section className="panel session-card"><div className="panel-head"><h2><CalendarClock/>{isClosed?"Thông tin buổi học":"Buổi học hiện tại"}</h2>{session&&<LiveBadge session={session} now={now}/>}</div>
     <div className="session-inner"><label className="chosen-course"><span className="course-mark"><BookOpenText size={25} strokeWidth={1.7}/></span><span className="selected-text"><strong>{course.code}{!!course.sample&&<small>Lớp mẫu</small>}</strong><span>{course.title||"Lớp học của bạn"}</span></span><ChevronsUpDown size={17}/><select value={course.id} aria-label="Chọn lớp điểm danh" onChange={e=>select(e.target.value)}>{courses.map(c=><option key={c.id} value={c.id}>{c.code}{c.sample?" (mẫu)":""}{c.title?" · "+c.title:""}</option>)}</select></label>
     {courseSessions.length>1&&<label className="session-picker"><span>Buổi học:</span>
       <select aria-label="Chọn buổi điểm danh" value={session?.id||""} onChange={e=>selectSession(e.target.value)}>
@@ -101,6 +114,7 @@ function ClassPanel({course,courses,courseSessions,session,activeSession,now,sel
     </label>}
     <dl className="session-details">
       <div><dt><DoorOpen/>Phòng học</dt><dd>{session?(session.roomLabel?<span className="room-tag">{session.roomLabel}</span>:"Chỉ webcam"):"—"}</dd></div>
+      {session?.roomId&&sessionSync&&<div className="session-camera-row"><dt><Camera/>Camera phòng {session.roomLabel}</dt><dd><span className="status-badges"><CameraOnlineBadge sync={sessionSync} now={now} roomLabel={session.roomLabel}/>{sessionSync.state!=="unpaired"&&<SyncBadge sync={sessionSync} now={now} forceStale={isClosed}/>}</span></dd></div>}
       <div><dt><CalendarDays/>Ngày học</dt><dd>{session?date(session.starts):"—"}</dd></div>
       <div><dt><Clock3/>Giờ mở buổi</dt><dd>{time(session?.starts)}</dd></div>
       <div><dt><Timer/>Tính đi muộn từ</dt><dd className="late-time">{time(session?.late)}{session&&date(session.late)!==date(session.starts)?" · "+date(session.late):""}</dd></div>
@@ -185,6 +199,8 @@ export default function Dashboard({username,role,onLogout,onExpired,sourceUrl}:{
   const course=data?.courses.find(c=>c.id===data.courseId);
   const courseSessions=course&&data?data.sessions.filter(s=>s.courseId===course.id).sort((a,b)=>b.starts-a.starts):[];
   const session=data?.sessions.find(s=>s.id===data.sessionId);
+  const roomSummary=session?.roomId?data?.rooms.find(r=>r.id===session.roomId):undefined;
+  const sessionSync=session?(now>0&&roomSummary?computeCameraSync(roomSummary,session,now):session.cameraSync):null;
   const sessionClosed=!!session&&phase(session,now)==="closed";
   const enabled=!!session&&phase(session,now)==="open"&&!switching;
   const activeSession=course&&data?(data.sessions.find(s=>s.courseId===course.id&&phase(s,now)==="open")||data.sessions.find(s=>s.courseId===course.id&&phase(s,now)==="scheduled")):undefined;
@@ -232,7 +248,7 @@ export default function Dashboard({username,role,onLogout,onExpired,sourceUrl}:{
       const r=await api<{courseId:string;sessionId:string;cacheFlagged?:boolean}>(path,{action:"close",sessionId:session.id,...(force?{force:true}:{})});
       setDialog(null);setCloseSyncOverride(null);
       await refresh(session.courseId,session.id,true);
-      message(r.cacheFlagged?"Đã đóng buổi học và gắn cờ chờ camera đồng bộ sạch.":"Đã đóng buổi học và lưu kết quả.");
+      message(r.cacheFlagged?"Đã đóng buổi học và gắn cờ chờ camera đồng bộ.":"Đã đóng buổi học và lưu kết quả.");
     }catch(e){
       const err=e as ApiError;
       const detail=err.detail as {code?:string;cameraSync?:CameraSyncInfo}|undefined;
@@ -313,10 +329,10 @@ export default function Dashboard({username,role,onLogout,onExpired,sourceUrl}:{
     !course?<OnboardingEmpty onCreate={()=>show("create")} onCameras={()=>navigate("cameras")}/>:
     page==="live"?<>
     <div className="live-deck"><CameraPanel enabled={enabled&&!dialog} sessionId={data.sessionId} onRead={onRead} manual={()=>show("manual")}/>
-    <ClassPanel course={course} courses={data.courses} courseSessions={courseSessions} session={session} activeSession={activeSession} now={now} select={c=>selectCourse(c)} selectSession={selectSession} open={()=>show("open")} edit={openEdit} close={()=>show("close")}/></div>
+    <ClassPanel course={course} courses={data.courses} courseSessions={courseSessions} session={session} sessionSync={sessionSync} activeSession={activeSession} now={now} select={c=>selectCourse(c)} selectSession={selectSession} open={()=>show("open")} edit={openEdit} close={()=>show("close")}/></div>
     {session&&phase(session,now)==="scheduled"&&<div className="state-note"><CalendarClock size={18}/>Buổi học sẽ mở lúc {time(session.starts)} ngày {date(session.starts)}{session.roomLabel?" tại phòng "+session.roomLabel:""}.</div>}
     {!session&&<div className="state-note"><CalendarClock size={18}/>Lên lịch buổi điểm danh để bắt đầu quét QR.</div>}
-    {session?.cameraSync?.flagged&&<div className={"cache-warning "+(session.cameraSync.state==="review"?"danger":"warn")} role="alert"><AlertCircle size={18}/><span>{cacheWarningText(session.roomLabel,session.cameraSync)}</span></div>}
+    {sessionSync?.flagged&&<div className={"cache-warning "+((sessionSync.state==="review"||(sessionSync.reviewCount??0)>0)?"danger":"warn")} role="alert"><AlertCircle size={18}/><span>{cacheWarningText(session.roomLabel,sessionSync,now)}</span></div>}
     {feedback&&<Notice v={feedback} clear={()=>setFeedback(null)}/>}
     <Stats members={data.members} closed={sessionClosed}/><AttendanceTable course={course} session={session} members={data.members} now={now} onImport={()=>show("import")}/></>:
     page==="classes"?<ClassesView data={data} course={course} now={now} onSelect={c=>selectCourse(c)} onImport={()=>show("import")} onLive={c=>selectCourse(c,"live")} onOpen={()=>show("open")} onEditCourse={openEditCourse} onDeleteCourse={openDeleteCourse} onDeleteStudent={openDeleteStudent} onShowQr={openStudentQr}/>:
@@ -328,12 +344,12 @@ export default function Dashboard({username,role,onLogout,onExpired,sourceUrl}:{
     {dialog==="student_qr"&&targetStudent&&<StudentQrModal student={targetStudent} onClose={()=>{setDialog(null);setTargetStudent(null);}}/>}
 
     {dialog==="close"&&session&&course&&(()=>{
-      const modalSync=closeSyncOverride??session.cameraSync;
+      const modalSync=closeSyncOverride??sessionSync;
       const needsForce=Boolean(session.roomId&&modalSync?.flagged);
       return <Modal title="Đóng buổi học?" subtitle={"Lớp "+course.code+" · "+date(session.starts)} onClose={()=>{if(!closing){setDialog(null);setCloseSyncOverride(null);}}}><div className="modal-body">
         <p>Đã ghi nhận <strong>{data?.members.filter(m=>m.scanned!==null).length}/{data?.members.length}</strong> sinh viên. Sau khi đóng, buổi học chỉ nhận các lượt camera đã quét trước giờ đóng và gửi bù trong vòng 24 giờ.</p>
-        {session.roomId&&modalSync?.state==="clean"&&<div className="cache-modal-note clean"><CircleCheck size={17}/><span>Camera phòng <strong>{session.roomLabel}</strong> đã xác nhận bộ nhớ đệm sạch{modalSync.lastCleanAt!==null?" lúc "+time(modalSync.lastCleanAt):""}.</span></div>}
-        {needsForce&&modalSync&&<div className={"cache-modal-note "+(modalSync.state==="review"?"danger":"warn")} role="alert"><AlertCircle size={17}/><div><strong>Cảnh báo bộ nhớ đệm camera chưa sạch</strong><p>{cacheWarningText(session.roomLabel,modalSync)} Nếu đóng ngay, buổi học sẽ được gắn cờ để theo dõi cho tới khi camera xác nhận đồng bộ sạch.</p></div></div>}
+        {session.roomId&&modalSync?.state==="clean"&&<div className="cache-modal-note clean"><CircleCheck size={17}/><span>Camera phòng <strong>{session.roomLabel}</strong> đã đồng bộ{modalSync.lastCleanAt!==null?" lúc "+time(modalSync.lastCleanAt):""}.</span></div>}
+        {needsForce&&modalSync&&<div className={"cache-modal-note "+((modalSync.state==="review"||(modalSync.reviewCount??0)>0)?"danger":"warn")} role="alert"><AlertCircle size={17}/><div><strong>Cảnh báo camera chưa đồng bộ xong</strong><p>{cacheWarningText(session.roomLabel,modalSync,now)} Nếu đóng ngay, buổi học sẽ được gắn cờ để theo dõi cho tới khi camera xác nhận đã đồng bộ.</p></div></div>}
         {closeError&&<p className="form-error">{closeError}</p>}
       </div><div className="modal-footer"><button className="btn" disabled={closing} onClick={()=>{setDialog(null);setCloseSyncOverride(null);}}>Quay lại</button><button className="btn danger" disabled={closing} onClick={()=>void closeSession(needsForce)}><DoorClosed/>{closing?"Đang đóng…":needsForce?"Vẫn đóng & gắn cờ":"Đóng buổi học"}</button></div></Modal>;
     })()}

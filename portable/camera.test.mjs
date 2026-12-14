@@ -567,3 +567,78 @@ test("rejected scan issue logging, remote review clear timestamp, and room delet
     db.close();
   }
 });
+
+test("camera online/offline status across cameras, attendance snapshot, and admin overview", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    const teacher = client(db);
+    const esp = client(db);
+    const password = "sample test phrase for online status";
+    await success(teacher("/api/account", { action: "register", username: "online.admin", password }));
+
+    const { roomId } = await success(teacher(admin, { action: "create", label: "D9-501" }));
+
+    // 1. Unpaired room -> online: false everywhere.
+    assert.equal((await success(teacher(admin))).rooms.find(r => r.id === roomId).online, false);
+    assert.equal((await success(teacher(attendance))).rooms.find(r => r.id === roomId).online, false);
+    assert.equal((await success(teacher("/api/admin"))).rooms.find(r => r.id === roomId).online, false);
+
+    // 2. Paired room never seen -> online: false everywhere.
+    const { token } = await success(teacher(admin, { action: "issue", roomId, revision: 0 }));
+    assert.equal((await success(teacher(admin))).rooms.find(r => r.id === roomId).online, false);
+    assert.equal((await success(teacher(attendance))).rooms.find(r => r.id === roomId).online, false);
+    assert.equal((await success(teacher("/api/admin"))).rooms.find(r => r.id === roomId).online, false);
+
+    // 3. Paired room after device heartbeat -> online: true everywhere.
+    await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "0" }));
+    assert.equal((await success(teacher(admin))).rooms.find(r => r.id === roomId).online, true);
+    assert.equal((await success(teacher(attendance))).rooms.find(r => r.id === roomId).online, true);
+    assert.equal((await success(teacher("/api/admin"))).rooms.find(r => r.id === roomId).online, true);
+
+    // 4. Stale room (last_seen_at & last_clean_at 10 hours ago, queue=0, review=0):
+    //    online: false everywhere, open session stale+flagged, closed session clean+unflagged (if closed before last_clean_at).
+    const now = Date.now();
+    const tenHoursAgo = now - 10 * 60 * 60 * 1000;
+    const openCourse = await success(teacher(attendance, {
+      action: "create",
+      code: "IT4020",
+      students: [{ mssv: "20231001", name: "Student Open", group: "IT1" }],
+      hours: { starts: now - 60000, late: now + 600000, closesAt: now + 1200000, roomId },
+    }));
+    const closedCourse = await success(teacher(attendance, {
+      action: "create",
+      code: "IT4021",
+      students: [{ mssv: "20231002", name: "Student Closed", group: "IT1" }],
+      hours: { starts: tenHoursAgo - 3600000, late: tenHoursAgo - 3000000, closesAt: tenHoursAgo - 600000, roomId },
+    }));
+    await success(teacher(attendance, { action: "close", sessionId: closedCourse.sessionId, force: true }));
+    db.prepare("UPDATE sessions SET closed=? WHERE id=?").bind(tenHoursAgo - 600000, closedCourse.sessionId).run();
+    db.prepare("UPDATE camera_rooms SET last_seen_at=?, last_clean_at=?, pending_count=0, review_count=0 WHERE id=?")
+      .bind(tenHoursAgo, tenHoursAgo, roomId).run();
+
+    assert.equal((await success(teacher(admin))).rooms.find(r => r.id === roomId).online, false);
+    assert.equal((await success(teacher("/api/admin"))).rooms.find(r => r.id === roomId).online, false);
+    const staleSnap = await success(teacher(attendance));
+    assert.equal(staleSnap.rooms.find(r => r.id === roomId).online, false);
+
+    const openSess = staleSnap.sessions.find(s => s.id === openCourse.sessionId);
+    assert.equal(openSess.cameraSync.online, false);
+    assert.equal(openSess.cameraSync.state, "stale");
+    assert.equal(openSess.cameraSync.flagged, true);
+
+    const closedSess = staleSnap.sessions.find(s => s.id === closedCourse.sessionId);
+    assert.equal(closedSess.cameraSync.online, false);
+    assert.equal(closedSess.cameraSync.state, "clean");
+    assert.equal(closedSess.cameraSync.flagged, false);
+
+    // 5. Revoked room with recent last_seen_at -> online: false everywhere.
+    await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "0" }));
+    assert.equal((await success(teacher(admin))).rooms.find(r => r.id === roomId).online, true);
+    await success(teacher(admin, { action: "revoke", roomId, revision: 1 }));
+    assert.equal((await success(teacher(admin))).rooms.find(r => r.id === roomId).online, false);
+    assert.equal((await success(teacher(attendance))).rooms.find(r => r.id === roomId).online, false);
+    assert.equal((await success(teacher("/api/admin"))).rooms.find(r => r.id === roomId).online, false);
+  } finally {
+    db.close();
+  }
+});

@@ -2,6 +2,7 @@ export const CAMERA_STALE_MS = 180000;
 export type CameraSyncState = "clean" | "pending" | "review" | "stale" | "unpaired";
 export type CameraSyncInfo = {
   state: CameraSyncState;
+  online: boolean;
   lastSeenAt: number | null;
   lastCleanAt: number | null;
   pendingCount: number | null;
@@ -32,6 +33,7 @@ export type RoomSummary = {
   label: string;
   issuedAt: number | null;
   revision: number;
+  online: boolean;
   lastSeenAt: number | null;
   lastCleanAt: number | null;
   pendingCount: number | null;
