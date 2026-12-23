@@ -110,7 +110,7 @@ A successful request returns HTTP 200:
 
 ## Batch queue flush
 
-To drain buffered scans efficiently over HTTPS, send `POST {base_url}/scans/batch` with `Authorization: Bearer <token>` and `Content-Type: application/json`. Body limit is 16,384 bytes and accepts 1–20 scan objects:
+To drain buffered scans efficiently over HTTPS, send `POST {base_url}/scans/batch` with `Authorization: Bearer <token>` and `Content-Type: application/json`. Body limit is 16,384 bytes and accepts 1–20 scan objects (/claim body limit is 1,024 bytes):
 
 ```json
 {
@@ -126,7 +126,7 @@ To drain buffered scans efficiently over HTTPS, send `POST {base_url}/scans/batc
 }
 ```
 
-Each scan in `scans` is processed independently in order with full idempotency; a single rejected scan does not block valid items in the same batch. A `401 invalid_token` error aborts the entire batch immediately. Otherwise, the response is HTTP 200:
+Each scan in `scans` is processed independently in order with full idempotency (byte-identical items within one batch reuse the first item's result, still returning one result per input item in order); a single rejected scan does not block valid items in the same batch. A `401 invalid_token` error aborts the entire batch immediately. Otherwise, the response is HTTP 200:
 
 ```json
 {
@@ -148,6 +148,16 @@ Each scan in `scans` is processed independently in order with full idempotency; 
 
 Rejected items appear in `results` with `{ "event_id", "http_status", "code", "error" }`.
 
+### Rapid scans and cache sizing (~200 students)
+
+A student holding up a QR produces many decodes, so the client must suppress duplicates before they reach the queue. Reference firmware limits (src/lopqr_client.cpp):
+
+- Per-student dedup: the same MSSV is queued once per STUDENT_DEDUP_WINDOW_MS = 10 minutes (effective window is max(cooldown, 10 min)). Dedup state holds up to RECENT_SCAN_SLOTS = 256 distinct students (hashed MSSV, 4 KB RAM); a new student is never blocked, and the oldest entry is evicted when full. If a scan cannot be stored (capture queue busy or flash queue full), its dedup entry is cleared so the student can scan again.
+- Cooldown cd (500–30000 ms, default 3000 ms) still debounces consecutive identical decodes; the 10-minute student window is applied on top.
+- Capture hand-off queue: 32 events. Flash queue /queue.jsonl: at most MAX_QUEUE_ITEMS = 500 events; review queue at most 200. One class of ~200 students therefore queues about 200 events, so a full offline session fits with margin.
+- Flush: the reference firmware sends up to 8 scans per POST /scans/batch (server maximum 20), so 200 queued scans drain in ~25 batches (≥10 at the server maximum). The server enforces no total pending limit.
+- Web camera scanner (camera.tsx) keeps no offline queue; it applies an 8-second per-code cooldown (bounded to 512 tracked codes) on top of consecutive-code suppression.
+- Server-side duplicates remain harmless: receipts are idempotent per event_id, and a second scan of the same student in a session returns lready_recorded.
 ## Offline queue and response handling
 
 Persist the event (`event_id`, `mssv`, `scanned_at_ms`) in flash before acknowledging it as queued. Once provisioned with a reliable UTC clock, the camera can capture and queue scans even while offline without needing to know which class is running. On reconnect, upload queued events oldest first (in batches via `POST /scans/batch` or individually via `POST /scans`). The server accepts delayed scans for up to 24 hours if their scan times fall from a scheduled session's opening time (inclusive) to its effective closing time (`min(closed, closes_at)`, exclusive).

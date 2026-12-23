@@ -31,7 +31,7 @@ export default function CameraPanel({enabled,sessionId,onRead,manual}:Props) {
       setMode("on");
       const canvas=document.createElement("canvas"),ctx=canvas.getContext("2d",{willReadFrequently:true});
       if(!ctx)throw new Error("Trình duyệt không hỗ trợ đọc khung hình webcam.");
-      let last="",lastSeen=0;
+      let last="",lastSeen=0;const sent=new Map<string,number>();
       async function frame() {
         if(epoch.current!==run || !ctx)return;
         try {
@@ -41,7 +41,8 @@ export default function CameraPanel({enabled,sessionId,onRead,manual}:Props) {
             ctx.drawImage(el,0,0,w,h);
             const qr=window.jsQR!(ctx.getImageData(0,0,w,h).data,w,h,{inversionAttempts:"attemptBoth"});
             const now=performance.now();
-            if(qr?.data){const shouldSend=qr.data!==last;last=qr.data;lastSeen=now;if(shouldSend)await read.current(qr.data);}
+            if(qr?.data){const prev=sent.get(qr.data);const shouldSend=qr.data!==last&&(prev===undefined||now-prev>8000);last=qr.data;lastSeen=now;
+               if(shouldSend){if(sent.size>=512){for(const [k,t] of sent)if(now-t>8000)sent.delete(k);if(sent.size>=512)sent.clear();}sent.set(qr.data,now);await read.current(qr.data);}}
             else if(now-lastSeen>900)last="";
           }
         } catch {if(epoch.current===run){stop();setError("Không thể đọc khung hình. Hãy bật lại webcam.");}return;}

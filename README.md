@@ -27,6 +27,7 @@ Cloudflare tạo kho dữ liệu mới cho lần triển khai này. Danh sách l
 
 - `components/attendance/` chứa giao diện, bảng điểm danh, nhập Excel và bộ quét webcam.
 - `lib/accounts.ts` quản lý mật khẩu đã băm và phiên đăng nhập. `lib/attendance-server.ts` đối chiếu sinh viên với buổi học.
+- `lib/camera-device.ts` xử lý API camera phòng học (xem `public/camera-api-v1.md`). Bộ quét webcam chống quét trùng cùng một mã trong 8 giây. Firmware ESP32 chỉ ghi một lần mỗi MSSV trong 10 phút, theo dõi tối đa 256 sinh viên và lưu tối đa 500 lượt quét chờ gửi, đủ cho lớp khoảng 200 sinh viên.
 - `migrations/` chứa các lệnh tạo bảng. `portable/` chứa máy chủ Node/SQLite và điểm vào cho Cloudflare Worker.
 - Sau khi sửa, chạy `npm ci`, `npm run build`, `npm test`, rồi `npm start`.
 - Để công khai mã, tạo một repository GitHub **Public** và đưa nội dung thư mục dự án vào. Giữ các tệp giấy phép trong kho. Tệp dữ liệu `data/`, cấu hình riêng và bí mật đã có trong `.gitignore`.

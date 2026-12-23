@@ -337,6 +337,14 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
 
     assert.deepEqual(batch1.results[4], batch1.results[0]);
 
+    // A full 20-item batch of rapid byte-identical duplicates stays within the body cap and yields identical results.
+    const evDup = crypto.randomUUID();
+    const dupScan = { event_id: evDup, mssv: "S001", scanned_at_ms: now - 3000 };
+    const dupBatch = await success(esp(devices + "/scans/batch", { scans: Array.from({ length: 20 }, () => dupScan) }, token));
+    assert.equal(dupBatch.results.length, 20);
+    assert.equal(dupBatch.results[0].outcome, "already_recorded");
+    for (const r of dupBatch.results) assert.deepEqual(r, dupBatch.results[0]);
+
     // Camera telemetry is reflected on GET /api/cameras and snapshot cameraSync.
     const roomsRes = await success(teacherA(admin));
     const room = roomsRes.rooms.find(r => r.id === roomId);

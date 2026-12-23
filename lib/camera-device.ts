@@ -762,6 +762,8 @@ export async function deviceScanBatch(
   }
 
   const results: BatchResultItem[] = [];
+  // Byte-identical repeats inside one batch (rapid duplicate events) reuse the first outcome without extra DB work.
+  const seen = new Map<string, BatchResultItem>();
   for (const item of scans) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       const msg = "Provide a UUIDv4 event_id, MSSV string, Unix timestamp in milliseconds, and optional session_id.";
@@ -775,6 +777,10 @@ export async function deviceScanBatch(
       continue;
     }
     const record = item as Input;
+    const dupKey = typeof record.event_id === "string" ? JSON.stringify(record) : null;
+    const dupHit = dupKey === null ? undefined : seen.get(dupKey);
+    if (dupHit) { results.push(dupHit); continue; }
+    const before = results.length;
     try {
       const receipt = await deviceScan(db, access, record, received);
       results.push({
@@ -802,6 +808,7 @@ export async function deviceScanBatch(
         throw err;
       }
     }
+    if (dupKey !== null && results.length > before) seen.set(dupKey, results[results.length - 1]);
   }
 
   const bodyPending = parseNonNegInt(body.pending_after);
