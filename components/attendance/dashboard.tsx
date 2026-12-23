@@ -189,12 +189,47 @@ export default function Dashboard({username,role,onLogout,onExpired,sourceUrl}:{
     const hash=()=>{setPage(hashPage());setMobile(false);setDialog(null);setTargetSession(null);setFeedback(null);};
     window.addEventListener("hashchange",hash);
     const tick=setInterval(()=>setNow(Date.now()+offset.current),1000);
-    const sync=()=>{if(!document.hidden)void refresh();};window.addEventListener("focus",sync);const poll=setInterval(sync,20000);
+    const sync=()=>{if(!document.hidden)void refresh();};window.addEventListener("focus",sync);const poll=setInterval(sync,5000);
     return()=>{clearInterval(tick);clearInterval(poll);window.removeEventListener("hashchange",hash);window.removeEventListener("focus",sync);if(timer.current)clearTimeout(timer.current);};
   },[refresh,hashPage]);
 
+  useEffect(()=>{
+    let swipe:{mode:"open"|"close";x:number;y:number}|null=null;
+    const onStart=(e:TouchEvent)=>{
+      if(window.innerWidth>900||dialog||e.touches.length!==1){swipe=null;return;}
+      const t=e.touches[0];
+      if(!mobile&&t.clientX<=28){
+        const el=e.target instanceof Element?e.target:null;
+        if(!el?.closest("button,a,input,select,textarea,label"))e.preventDefault();
+        swipe={mode:"open",x:t.clientX,y:t.clientY};
+      }else if(mobile){
+        swipe={mode:"close",x:t.clientX,y:t.clientY};
+      }else{
+        swipe=null;
+      }
+    };
+    const onMove=(e:TouchEvent)=>{
+      if(!swipe||e.touches.length!==1)return;
+      const t=e.touches[0],dx=t.clientX-swipe.x,dy=t.clientY-swipe.y;
+      if(Math.abs(dy)>42&&Math.abs(dy)>Math.abs(dx)){swipe=null;return;}
+      if(swipe.mode==="open"&&dx>36&&dx>Math.abs(dy)*1.3){setMobile(true);swipe=null;}
+      else if(swipe.mode==="close"&&dx<-36&&-dx>Math.abs(dy)*1.3){setMobile(false);swipe=null;}
+    };
+    const onEnd=()=>{swipe=null;};
+    document.addEventListener("touchstart",onStart,{passive:false});
+    document.addEventListener("touchmove",onMove,{passive:true});
+    document.addEventListener("touchend",onEnd,{passive:true});
+    document.addEventListener("touchcancel",onEnd,{passive:true});
+    return()=>{
+      document.removeEventListener("touchstart",onStart);
+      document.removeEventListener("touchmove",onMove);
+      document.removeEventListener("touchend",onEnd);
+      document.removeEventListener("touchcancel",onEnd);
+    };
+  },[mobile,dialog]);
+
   function message(text:string){setToast(text);if(timer.current)clearTimeout(timer.current);timer.current=setTimeout(()=>setToast(""),4200);}
-  function navigate(p:Page){const n=navs.find(item=>item.id===p)||navs[0];if(location.hash!=="#"+n.slug)history.pushState(null,"","#"+n.slug);setPage(n.id);setMobile(false);setDialog(null);setTargetSession(null);setFeedback(null);window.scrollTo({top:0});}
+  function navigate(p:Page){const n=navs.find(item=>item.id===p)||navs[0];if(location.hash!=="#"+n.slug)history.replaceState(null,"","#"+n.slug);setPage(n.id);setMobile(false);setDialog(null);setTargetSession(null);setFeedback(null);window.scrollTo({top:0});}
 
   const course=data?.courses.find(c=>c.id===data.courseId);
   const courseSessions=course&&data?data.sessions.filter(s=>s.courseId===course.id).sort((a,b)=>b.starts-a.starts):[];

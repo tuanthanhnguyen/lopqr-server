@@ -1,4 +1,5 @@
-export const CAMERA_STALE_MS = 180000;
+export const CAMERA_POLL_MS = 5000;
+export const CAMERA_STALE_MS = 12000; // Offline after 2 missed 5s pings (+2s network jitter)
 export type CameraSyncState = "clean" | "pending" | "review" | "stale" | "unpaired";
 export type CameraSyncInfo = {
   state: CameraSyncState;

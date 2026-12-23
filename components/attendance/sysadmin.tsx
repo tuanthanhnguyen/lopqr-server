@@ -53,7 +53,16 @@ export default function SysadminPanel({
     }
   }, [onExpired]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    const sync = () => { if (!document.hidden) void load(); };
+    window.addEventListener("focus", sync);
+    const poll = setInterval(sync, 5000);
+    return () => {
+      clearInterval(poll);
+      window.removeEventListener("focus", sync);
+    };
+  }, [load]);
 
   async function runAction(body: Record<string, unknown>, okMsg: string, fromModal = false) {
     setBusy(true);
