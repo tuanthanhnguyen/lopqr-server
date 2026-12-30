@@ -61,7 +61,7 @@ export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwn
       }
       const access = await deviceAccess(db, req);
       if (route === "/session") {
-        const data = await deviceSession(db, access, received);
+        const data = deviceSession(access, received);
         await recordDeviceTelemetry(db, access, received, telemetry);
         return json(data);
       }

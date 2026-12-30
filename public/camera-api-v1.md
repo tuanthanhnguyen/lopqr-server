@@ -4,16 +4,14 @@ The camera firmware decodes a student QR and reports the MSSV over HTTPS. Each p
 
 ## Provisioning
 
-Enter setup mode through a deliberate local action, such as a long press. Scan the instructor’s setup QR.
+Enter setup mode through a deliberate local action (such as `SETUP` over serial or automatic setup on an unprovisioned device). Scan the instructor’s quick-pairing QR.
 
-### Quick Pairing (default)
-
-By default, the web dashboard generates a single-use, 10-minute pairing code encoded in a compact QR string:
+The web dashboard generates a single-use, 10-minute pairing code encoded in a compact QR string (at most 500 bytes):
 
 - Minimal (`21×21` QR Version 1): `LQR1:<16-char code>`
 - With optional Wi-Fi / custom origin: `LQR1|<16-char code>|<escaped-ssid>|<escaped-pass>[|<origin>]` (where `\` and `|` inside fields are backslash-escaped).
 
-The 16-character code uses the unambiguous uppercase alphabet `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`. Exchange it once at `POST {base_url}/claim` (without `Authorization` header):
+The 16-character code uses the unambiguous uppercase alphabet `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`. Restrict the target origin to HTTPS and `/api/v1/device`, verify TLS certificates, and disable redirects. Exchange the code once at `POST {base_url}/claim` (without `Authorization` header):
 
 ```json
 {
@@ -22,24 +20,7 @@ The 16-character code uses the unambiguous uppercase alphabet `23456789ABCDEFGHJ
 }
 ```
 
-On HTTP 200, the server atomically consumes the pairing code, rotates the room access token, and returns the standard `GET /session` response along with `token` and any optional `config` (`flash`, `vflip`, `hmirror`, `cd`, `ntp`). On `expected_room_id` mismatch, the server returns `409 room_mismatch` without consuming the code.
-
-### Legacy JSON provisioning
-
-For older firmware or custom JSON envelopes, the instructor can toggle the legacy JSON QR mode:
-
-```json
-{
-  "lopqr": {
-    "v": 1,
-    "base_url": "https://lopqr-server.onrender.com/api/v1/device",
-    "room_id": "<room ID>",
-    "token": "<room access token>"
-  }
-}
-```
-
-The instructor can rename the top-level `lopqr` key and add sibling metadata. If the firmware supports renamed keys, accept exactly one top-level object with the four fields above and `v: 1`. Allow JSON Unicode escapes and up to 500 bytes of input. Restrict `base_url` to the expected HTTPS origin and `/api/v1/device` path, or the origin deliberately configured for a self-hosted deployment. Verify the TLS certificate and hostname and disable redirects. Call `GET /session` with the new token and match `room.id` against the provisioned `room_id` before saving the configuration. Keep credentials in protected persistent storage and out of firmware source, logs, URLs, and normal student-scanning mode. Replacing a token invalidates the previous token immediately.
+On HTTP 200, the server atomically consumes the pairing code, rotates the room access token, resets room telemetry, and returns the heartbeat payload along with `token` and any optional `config` (`flash`, `vflip`, `hmirror`, `cd`, `ntp`). On `expected_room_id` mismatch, the server returns `409 room_mismatch` without consuming the code. Keep credentials in protected persistent storage and out of firmware source, logs, URLs, and normal student-scanning mode.
 
 ## Cache telemetry headers
 
@@ -50,7 +31,7 @@ Send both integer headers on device requests, including the heartbeat after drai
 
 Only a report with both headers explicitly zero refreshes `last_clean_at`. Omitted counts never certify a clean queue. After applying results locally, send a new snapshot on the next request. The dashboard checks the latest counts and clean time before closing a room session.
 
-## Read room status and clock
+## Heartbeat and clock sync
 
 Send `GET {base_url}/session` with `Authorization: Bearer <token>`. No instructor login or cookies are required.
 
@@ -58,20 +39,11 @@ Send `GET {base_url}/session` with `Authorization: Bearer <token>`. No instructo
 {
   "room": { "id": "<room ID>", "label": "D9-103" },
   "server_time_ms": 1796255100000,
-  "max_delay_ms": 86400000,
-  "mode": "room_schedule",
-  "session": {
-    "id": "<session ID>",
-    "course_code": "MI1041",
-    "opens_at_ms": 1796255100000,
-    "late_at_ms": 1796255700000,
-    "closes_at_ms": 1796262300000,
-    "state": "open"
-  }
+  "max_delay_ms": 86400000
 }
 ```
 
-Query on startup and reconnect, and periodically (e.g., every 5 seconds) to keep the UTC clock synchronized against `server_time_ms`, report `X-Device-Queue`/`X-Device-Review` telemetry, and display diagnostic status. `mode` is `"room_schedule"`, indicating that the firmware does **not** need to lock scans to `session.id`. `session` shows the currently open session (or next upcoming scheduled session, or `null`) and includes `closes_at_ms` when auto-close is configured. If an instructor clears device issues from the dashboard, `GET /session` and `POST /scans` also include `review_cleared_at_ms` (Unix ms) so the firmware can clear its local review queue once when a newer timestamp arrives. All timestamps use UTC Unix milliseconds as 64-bit integers. The server caps timestamps up to 2 seconds ahead at the receipt time and rejects larger clock offsets.
+Query on startup, reconnect, after draining the pending queue, and periodically (e.g., every 5 seconds) to keep the UTC clock synchronized against `server_time_ms` and report `X-Device-Queue`/`X-Device-Review` telemetry. The server matches scans to room schedules on upload, so the heartbeat omits per-session schedule queries. If an instructor clears device issues from the dashboard, `GET /session` and `POST /scans` also include `review_cleared_at_ms` (Unix ms) so the firmware can clear its local review queue once when a newer timestamp arrives. All timestamps use UTC Unix milliseconds as 64-bit integers. The server caps timestamps up to 2 seconds ahead at the receipt time and rejects larger clock offsets.
 
 ## Report one or more scans
 
