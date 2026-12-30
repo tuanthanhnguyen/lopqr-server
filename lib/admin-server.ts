@@ -290,7 +290,6 @@ export async function adminAction(
     }
     await db.batch([
       db.prepare("DELETE FROM camera_scan_events WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.owner=?)").bind(target.owner),
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.owner=?)").bind(target.owner),
       db.prepare("DELETE FROM session_students WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.owner=?)").bind(target.owner),
       db.prepare("DELETE FROM sessions WHERE course_id IN (SELECT id FROM courses WHERE owner=?)").bind(target.owner),
       db.prepare("DELETE FROM students WHERE course_id IN (SELECT id FROM courses WHERE owner=?)").bind(target.owner),
@@ -309,7 +308,6 @@ export async function adminAction(
     }
     await db.batch([
       db.prepare("DELETE FROM camera_scan_events WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(courseId),
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(courseId),
       db.prepare("DELETE FROM session_students WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(courseId),
       db.prepare("DELETE FROM sessions WHERE course_id=?").bind(courseId),
       db.prepare("DELETE FROM students WHERE course_id=?").bind(courseId),
@@ -325,7 +323,6 @@ export async function adminAction(
     }
     await db.batch([
       db.prepare("DELETE FROM camera_scan_events WHERE session_id=?").bind(sessionId),
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id=?").bind(sessionId),
       db.prepare("DELETE FROM session_students WHERE session_id=?").bind(sessionId),
       db.prepare("DELETE FROM sessions WHERE id=?").bind(sessionId),
     ]);
@@ -355,7 +352,6 @@ export async function adminAction(
     if (sampleCount > 0) {
       await db.batch([
         db.prepare("DELETE FROM camera_scan_events WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.sample=1)"),
-        db.prepare("DELETE FROM camera_room_sessions WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.sample=1)"),
         db.prepare("DELETE FROM session_students WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.sample=1)"),
         db.prepare("DELETE FROM sessions WHERE course_id IN (SELECT id FROM courses WHERE sample=1)"),
         db.prepare("DELETE FROM students WHERE course_id IN (SELECT id FROM courses WHERE sample=1)"),

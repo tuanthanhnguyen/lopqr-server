@@ -269,7 +269,6 @@ export async function change(db: D1Database, owner: string, input: Action, recei
     const id=String(input.courseId||""); await owned(db,owner,id);
     await db.batch([
       db.prepare("DELETE FROM camera_scan_events WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(id),
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(id),
       db.prepare("DELETE FROM session_students WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(id),
       db.prepare("DELETE FROM sessions WHERE course_id=?").bind(id),
       db.prepare("DELETE FROM students WHERE course_id=?").bind(id),
@@ -296,7 +295,6 @@ export async function change(db: D1Database, owner: string, input: Action, recei
   if (input.action==="delete_session") {
     await db.batch([
       db.prepare("DELETE FROM camera_scan_events WHERE session_id=?").bind(sessionId),
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id=?").bind(sessionId),
       db.prepare("DELETE FROM session_students WHERE session_id=?").bind(sessionId),
       db.prepare("DELETE FROM sessions WHERE id=?").bind(sessionId),
     ]);
@@ -307,11 +305,8 @@ export async function change(db: D1Database, owner: string, input: Action, recei
     const parsed = schedule(input.hours);
     await ensureRoom(db, parsed.roomId);
     await checkCourseOverlap(db, session.courseId, [{ starts: parsed.starts, closesAt: parsed.closesAt }], sessionId);
-    const [, updated] = await db.batch([
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id=?").bind(sessionId),
-      db.prepare("UPDATE sessions SET starts=?,late=?,closes_at=?,room_id=? WHERE id=? AND closed IS NULL")
-        .bind(parsed.starts, parsed.late, parsed.closesAt, parsed.roomId, sessionId),
-    ]);
+    const updated = await db.prepare("UPDATE sessions SET starts=?,late=?,closes_at=?,room_id=? WHERE id=? AND closed IS NULL")
+      .bind(parsed.starts, parsed.late, parsed.closesAt, parsed.roomId, sessionId).run();
     if (!updated.meta.changes) throw new RequestIssue("Buổi học đã đóng, không thể chỉnh sửa.", 409);
     return { courseId:session.courseId, sessionId };
   }

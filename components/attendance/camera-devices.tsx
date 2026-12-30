@@ -347,12 +347,10 @@ function issueCodeLabel(code: string) {
   switch (code) {
     case "no_active_session": return "Không có lớp đang mở trong phòng lúc quét";
     case "student_not_enrolled": return "MSSV không thuộc danh sách lớp đang mở";
-    case "outside_session": return "Ngoài khung giờ điểm danh của buổi học";
     case "scan_expired": return "Lượt quét quá hạn 24 giờ";
     case "clock_ahead": return "Đồng hồ camera chạy nhanh so với máy chủ";
     case "event_conflict": return "Trùng event_id với một lượt quét khác";
     case "invalid_scan": return "Dữ liệu lượt quét không hợp lệ";
-    case "wrong_session": return "Buổi học không gắn với phòng này";
     default: return code;
   }
 }

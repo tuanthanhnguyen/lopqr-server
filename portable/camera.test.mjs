@@ -22,6 +22,14 @@ function client(db) {
   };
 }
 
+async function submitOne(esp, data, token) {
+  const response = await esp(devices + "/scans", { scans: [data] }, token);
+  if (response.status !== 200) return response;
+  assert.equal(response.body.results.length, 1);
+  const [body] = response.body.results;
+  return { status: body.http_status, body };
+}
+
 async function success(reply) {
   const { status, body } = await reply;
   assert.equal(status, 200, JSON.stringify(body));
@@ -78,15 +86,17 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     assert.equal(secondCurrent.session.id, next);
     assert.equal(secondCurrent.session.state, "scheduled");
 
-    // Legacy explicit session_id scan checks.
-    const scan = { event_id: crypto.randomUUID(), session_id: sessionId, mssv: "00123", scanned_at_ms: current.session.opens_at_ms };
-    const submit = (data, bearer = token) => esp(devices + "/scans", data, bearer);
-    assert.equal((await submit(scan, secondToken)).body.code, "wrong_session");
+    const scan = { event_id: crypto.randomUUID(), mssv: "00123", scanned_at_ms: current.session.opens_at_ms };
+    const submit = (data, bearer = token) => submitOne(esp, data, bearer);
+    assert.equal((await esp(devices + "/scans", scan, token)).body.code, "invalid_batch");
+    assert.equal((await esp(devices + "/scans/batch", { scans: [scan] }, token)).status, 404);
+    assert.equal((await submit({ ...scan, session_id: sessionId })).body.code, "invalid_scan");
+    assert.equal((await submit(scan, secondToken)).body.code, "no_active_session");
     assert.equal((await submit({ ...scan, mssv: 123 })).body.code, "invalid_scan");
     assert.equal((await submit({ ...scan, mssv: "00000" })).body.code, "student_not_enrolled");
     assert.equal((await submit({ ...scan, scanned_at_ms: now + 30000 })).body.code, "clock_ahead");
     assert.equal((await submit({ ...scan, scanned_at_ms: now - 90000000 })).body.code, "scan_expired");
-    assert.equal((await submit({ ...scan, scanned_at_ms: scan.scanned_at_ms - 1 })).body.code, "outside_session");
+    assert.equal((await submit({ ...scan, scanned_at_ms: scan.scanned_at_ms - 1 })).body.code, "no_active_session");
 
     const both = await Promise.all([success(submit(scan)), success(submit(scan))]);
     assert.deepEqual(both[0], both[1]);
@@ -125,7 +135,7 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     assert.equal(delayed.outcome, "recorded");
     assert.ok(delayed.received_at_ms >= closed);
     assert.deepEqual(await success(submit(scan)), receipt);
-    assert.equal((await submit({ ...queued, event_id: crypto.randomUUID(), mssv: "00126", scanned_at_ms: closed })).body.code, "outside_session");
+    assert.equal((await submit({ ...queued, event_id: crypto.randomUUID(), mssv: "00126", scanned_at_ms: closed })).body.code, "no_active_session");
 
     const { sessionId: following } = await success(create("MI1043", now + 120000, now + 180000, { roomId }));
     assert.equal((await success(esp(devices + "/session", null, token))).session.id, following);
@@ -159,7 +169,7 @@ test("room-schedule scans without session_id, overlapping check-in windows, and 
 
     const { roomId } = await success(teacherA(admin, { action: "create", label: "D9-103" }));
     const { token } = await success(teacherA(admin, { action: "issue", roomId, revision: 0 }));
-    const submit = (data, bearer = token) => esp(devices + "/scans", data, bearer);
+    const submit = (data, bearer = token) => submitOne(esp, data, bearer);
 
     const now = Date.now();
     // Future class only -> scanning now must return 409 no_active_session.
@@ -295,10 +305,10 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     }));
 
     // Empty or oversized batches must be rejected with 400 invalid_batch.
-    const emptyBatch = await esp(devices + "/scans/batch", { scans: [] }, token);
+    const emptyBatch = await esp(devices + "/scans", { scans: [] }, token);
     assert.equal(emptyBatch.status, 400);
     assert.equal(emptyBatch.body.code, "invalid_batch");
-    const bigBatch = await esp(devices + "/scans/batch", { scans: Array.from({ length: 21 }, () => ({})) }, token);
+    const bigBatch = await esp(devices + "/scans", { scans: Array.from({ length: 21 }, () => ({})) }, token);
     assert.equal(bigBatch.status, 400);
     assert.equal(bigBatch.body.code, "invalid_batch");
 
@@ -306,19 +316,20 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     const ev1 = crypto.randomUUID();
     const ev2 = crypto.randomUUID();
     const ev3 = crypto.randomUUID();
-    const batch1 = await success(esp(devices + "/scans/batch", {
+    const batch1 = await success(esp(devices + "/scans", {
       scans: [
         { event_id: ev1, mssv: "S001", scanned_at_ms: now - 10000 },
         { event_id: ev2, mssv: "S003", scanned_at_ms: now - 5000 },
         { event_id: ev3, mssv: "99999", scanned_at_ms: now - 4000 },
         { event_id: "not-a-uuid", mssv: 123, scanned_at_ms: now },
         { event_id: ev1, mssv: "S001", scanned_at_ms: now - 10000 },
+        null,
       ],
-      pending_after: 2,
-      review_count: 1,
-    }, token));
+      pending_after: 0, // Obsolete predictions must not override measured headers.
+      review_count: 0,
+    }, token, { "X-Device-Queue": "2", "X-Device-Review": "1" }));
 
-    assert.equal(batch1.results.length, 5);
+    assert.equal(batch1.results.length, 6);
     assert.equal(batch1.results[0].http_status, 200);
     assert.equal(batch1.results[0].outcome, "recorded");
     assert.equal(batch1.results[0].course_code, "MI3010");
@@ -336,11 +347,21 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     assert.equal(batch1.results[3].code, "invalid_scan");
 
     assert.deepEqual(batch1.results[4], batch1.results[0]);
+    assert.equal(batch1.results[5].code, "invalid_scan");
+
+    const replay = await success(esp(devices + "/scans", { scans: [
+      { mssv: "s001", scanned_at_ms: now - 10000, event_id: ev1.toUpperCase() },
+      { event_id: ev1, mssv: "S002", scanned_at_ms: now - 10000 },
+      { event_id: ev2, mssv: "S003", scanned_at_ms: now - 5000 },
+    ] }, token));
+    assert.deepEqual(replay.results[0], batch1.results[0]);
+    assert.equal(replay.results[1].code, "event_conflict");
+    assert.deepEqual(replay.results[2], batch1.results[1]);
 
     // A full 20-item batch of rapid byte-identical duplicates stays within the body cap and yields identical results.
     const evDup = crypto.randomUUID();
     const dupScan = { event_id: evDup, mssv: "S001", scanned_at_ms: now - 3000 };
-    const dupBatch = await success(esp(devices + "/scans/batch", { scans: Array.from({ length: 20 }, () => dupScan) }, token));
+    const dupBatch = await success(esp(devices + "/scans", { scans: Array.from({ length: 20 }, () => dupScan) }, token));
     assert.equal(dupBatch.results.length, 20);
     assert.equal(dupBatch.results[0].outcome, "already_recorded");
     for (const r of dupBatch.results) assert.deepEqual(r, dupBatch.results[0]);
@@ -373,16 +394,15 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     assert.equal(sessClosed.closeCacheFlagged, true);
     assert.equal(sessClosed.cameraSync.flagged, true);
 
-    // Camera later flushes buffered pre-close scan S002 with pending_after=0, review_count=1.
-    const batch2 = await success(esp(devices + "/scans/batch", {
+    // A post-flush heartbeat reports the actual remaining review count.
+    const batch2 = await success(esp(devices + "/scans", {
       scans: [{ event_id: crypto.randomUUID(), mssv: "S002", scanned_at_ms: now - 3000 }],
-      pending_after: 0,
-      review_count: 1,
     }, token));
     assert.equal(batch2.results[0].http_status, 200);
     assert.equal(batch2.results[0].outcome, "recorded");
     assert.equal(batch2.results[0].session_id, classA.sessionId);
 
+    await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "1" }));
     const reviewSnap = await success(teacherA(attendance + "?session=" + classA.sessionId));
     assert.equal(reviewSnap.sessions.find(s => s.id === classA.sessionId).cameraSync.state, "review");
     assert.equal(reviewSnap.sessions.find(s => s.id === classA.sessionId).cameraSync.flagged, true);
@@ -396,6 +416,12 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     assert.equal(cleanSess.cameraSync.state, "clean");
     assert.equal(cleanSess.cameraSync.flagged, false);
     assert.equal(cleanSnap.members.find(m => m.mssv === "S002").status, "ontime");
+
+    // Headerless and partial reports must not renew an old clean snapshot.
+    db.prepare("UPDATE camera_rooms SET last_clean_at=123 WHERE id=?").bind(roomId).run();
+    await success(esp(devices + "/session", null, token));
+    await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0" }));
+    assert.equal(db.prepare("SELECT last_clean_at FROM camera_rooms WHERE id=?").bind(roomId).first().last_clean_at, 123);
 
     // Room rename & delete: non-creator instructor is denied (403), creator or admin succeeds.
     assert.equal((await teacherB(admin, { action: "rename", roomId, label: "D9-999" })).status, 403);
@@ -517,7 +543,7 @@ test("rejected scan issue logging, remote review clear timestamp, and room delet
     const now = Date.now();
 
     // 1. Single scan rejected with no_active_session -> recorded in room issues.
-    const singleErr = await esp(devices + "/scans", {
+    const singleErr = await submitOne(esp, {
       event_id: crypto.randomUUID(),
       mssv: "20230001",
       scanned_at_ms: now,
@@ -532,13 +558,11 @@ test("rejected scan issue logging, remote review clear timestamp, and room delet
       students: [{ mssv: "20230002", name: "Valid Student", group: "IT1" }],
       hours: { starts: now - 60000, late: now + 600000, closesAt: now + 1200000, roomId },
     }));
-    const batchErr = await success(esp(devices + "/scans/batch", {
+    const batchErr = await success(esp(devices + "/scans", {
       scans: [
         { event_id: crypto.randomUUID(), mssv: "99999999", scanned_at_ms: now },
         { event_id: "bad-uuid", mssv: "20230003", scanned_at_ms: now },
       ],
-      pending_after: 0,
-      review_count: 1,
     }, token));
     assert.equal(batchErr.results[0].code, "student_not_enrolled");
     assert.equal(batchErr.results[1].code, "invalid_scan");
@@ -561,15 +585,13 @@ test("rejected scan issue logging, remote review clear timestamp, and room delet
     const sessAfterClear = await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "0" }));
     assert.equal(sessAfterClear.review_cleared_at_ms, cleared.clearedAt);
 
-    const batchAfterClear = await success(esp(devices + "/scans/batch", {
+    const batchAfterClear = await success(esp(devices + "/scans", {
       scans: [{ event_id: crypto.randomUUID(), mssv: "20230002", scanned_at_ms: now }],
-      pending_after: 0,
-      review_count: 0,
     }, token));
     assert.equal(batchAfterClear.review_cleared_at_ms, cleared.clearedAt);
 
     // 4. Deleting a room with logged issues succeeds cleanly.
-    await esp(devices + "/scans", { event_id: crypto.randomUUID(), mssv: "88888888", scanned_at_ms: now }, token);
+    await submitOne(esp, { event_id: crypto.randomUUID(), mssv: "88888888", scanned_at_ms: now }, token);
     await success(teacher(admin, { action: "delete", roomId }));
   } finally {
     db.close();

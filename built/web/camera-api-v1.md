@@ -43,12 +43,12 @@ The instructor can rename the top-level `lopqr` key and add sibling metadata. If
 
 ## Cache telemetry headers
 
-Every authenticated device request (`GET /session`, `POST /scans`, `POST /scans/batch`) may include two optional integer headers so the server tracks whether the camera's local flash cache is clean:
+Send both integer headers on device requests, including the heartbeat after draining the queue.
 
-- `X-Device-Queue`: number of queued scans still pending upload on the device (`>= 0`).
+- `X-Device-Queue` counts pending events in RAM and flash, including the current upload.
 - `X-Device-Review`: number of quarantined scans in the device's review queue (`>= 0`).
 
-`GET /session` also accepts optional query parameters `?q=<pending>&r=<review>` as a fallback, and `POST /scans/batch` accepts `pending_after` and `review_count` in its JSON body (taking precedence over headers). Whenever both effective counts equal `0`, the server records `last_clean_at = now`. Before closing a room-attached session, the web dashboard verifies that the room camera recently confirmed a clean cache (or warns the instructor and flags the session until the camera reconnects and confirms clean).
+Only a report with both headers explicitly zero refreshes `last_clean_at`. Omitted counts never certify a clean queue. After applying results locally, send a new snapshot on the next request. The dashboard checks the latest counts and clean time before closing a room session.
 
 ## Read room status and clock
 
@@ -71,46 +71,16 @@ Send `GET {base_url}/session` with `Authorization: Bearer <token>`. No instructo
 }
 ```
 
-Query on startup and reconnect, and periodically (e.g., every 60 seconds) to keep the UTC clock synchronized against `server_time_ms`, report `X-Device-Queue`/`X-Device-Review` telemetry, and display diagnostic status. `mode` is `"room_schedule"`, indicating that the firmware does **not** need to lock scans to `session.id`. `session` shows the currently open session (or next upcoming scheduled session, or `null`) and includes `closes_at_ms` when auto-close is configured. If an instructor clears device issues from the dashboard, `GET /session` and `POST /scans/batch` also include `review_cleared_at_ms` (Unix ms) so the firmware can clear its local review queue once when a newer timestamp arrives. All timestamps use UTC Unix milliseconds as 64-bit integers. The server caps timestamps up to 2 seconds ahead at the receipt time and rejects larger clock offsets.
+Query on startup and reconnect, and periodically (e.g., every 5 seconds) to keep the UTC clock synchronized against `server_time_ms`, report `X-Device-Queue`/`X-Device-Review` telemetry, and display diagnostic status. `mode` is `"room_schedule"`, indicating that the firmware does **not** need to lock scans to `session.id`. `session` shows the currently open session (or next upcoming scheduled session, or `null`) and includes `closes_at_ms` when auto-close is configured. If an instructor clears device issues from the dashboard, `GET /session` and `POST /scans` also include `review_cleared_at_ms` (Unix ms) so the firmware can clear its local review queue once when a newer timestamp arrives. All timestamps use UTC Unix milliseconds as 64-bit integers. The server caps timestamps up to 2 seconds ahead at the receipt time and rejects larger clock offsets.
 
-## Report a single scan
+## Report one or more scans
 
-Send `POST {base_url}/scans` with `Authorization: Bearer <token>` and `Content-Type: application/json`. Body limit is 2,048 bytes.
+Use the same array format for one scan or many. Send `POST {base_url}/scans` with a bearer token and `Content-Type: application/json`. The body limit is 16,384 bytes and the array must have 1–20 items.
 
-```json
-{
-  "event_id": "5ae5d94a-025e-46b9-8607-8dd04f3c5f34",
-  "mssv": "00123456",
-  "scanned_at_ms": 1796255130123
-}
-```
-
-- `session_id` is **optional**. Omit `session_id` in room-schedule mode so the server matches `(room_id, scanned_at_ms, mssv)` against all classes open in that room at `scanned_at_ms` (including overlapping check-in windows between consecutive classes). Legacy clients that include `session_id` continue to be supported.
+- Omit `session_id` from each input. The server rejects explicit session selection on this endpoint. It matches the room and student at the effective scan time, preferring unmarked enrollments, then latest opening time, then ascending session ID.
 - Generate a random UUIDv4 once per scan. On retry use the same ID and the same payload.
 - Keep MSSV as a string to preserve leading zeros. Send the decoded MSSV, extracted from the QR content if it contains other data. The server trims whitespace and uppercases letters. Valid identifiers contain 2–32 characters, start with a letter or digit and may also contain period, underscore and hyphen.
 - Set `scanned_at_ms` when decoding succeeds. The room comes from the bearer token.
-
-A successful request returns HTTP 200:
-
-```json
-{
-  "event_id": "5ae5d94a-025e-46b9-8607-8dd04f3c5f34",
-  "session_id": "<matched session ID>",
-  "course_code": "MI1041",
-  "mssv": "00123456",
-  "scanned_at_ms": 1796255130123,
-  "outcome": "recorded",
-  "status": "ontime",
-  "attendance_scanned_at_ms": 1796255130123,
-  "received_at_ms": 1796255130356
-}
-```
-
-`status` is `ontime` or `late`. The late threshold is inclusive. `outcome` is `recorded` for the event that writes the attendance row and `already_recorded` if that student already has a row for the matched session. In both cases `attendance_scanned_at_ms` and `received_at_ms` describe the stored attendance row, and `course_code` identifies the matched course. `scanned_at_ms` echoes the event time. Repeating an acknowledged event returns its original receipt and preserves the attendance row. This works even if the session has closed.
-
-## Batch queue flush
-
-To drain buffered scans efficiently over HTTPS, send `POST {base_url}/scans/batch` with `Authorization: Bearer <token>` and `Content-Type: application/json`. Body limit is 16,384 bytes and accepts 1–20 scan objects (/claim body limit is 1,024 bytes):
 
 ```json
 {
@@ -120,13 +90,13 @@ To drain buffered scans efficiently over HTTPS, send `POST {base_url}/scans/batc
       "mssv": "00123456",
       "scanned_at_ms": 1796255130123
     }
-  ],
-  "pending_after": 0,
-  "review_count": 0
+  ]
 }
 ```
 
-Each scan in `scans` is processed independently in order with full idempotency (byte-identical items within one batch reuse the first item's result, still returning one result per input item in order); a single rejected scan does not block valid items in the same batch. A `401 invalid_token` error aborts the entire batch immediately. Otherwise, the response is HTTP 200:
+An accepted batch returns HTTP 200 with one result per input in order. Match by event ID. A rejected scan does not block the others. A 401 or server failure may interrupt processing after earlier items committed. Retry unresolved scans unchanged after recovery.
+
+Both `recorded` and `already_recorded` have durable receipts keyed by room and event ID. The first attendance write wins. The returned attendance times describe that winning row. A repeated rejected scan may generate another diagnostic entry.
 
 ```json
 {
@@ -152,28 +122,26 @@ Rejected items appear in `results` with `{ "event_id", "http_status", "code", "e
 
 A student holding up a QR produces many decodes, so the client must suppress duplicates before they reach the queue. Reference firmware limits (src/lopqr_client.cpp):
 
-- Per-student dedup: the same MSSV is queued once per STUDENT_DEDUP_WINDOW_MS = 10 minutes (effective window is max(cooldown, 10 min)). Dedup state holds up to RECENT_SCAN_SLOTS = 256 distinct students (hashed MSSV, 4 KB RAM); a new student is never blocked, and the oldest entry is evicted when full. If a scan cannot be stored (capture queue busy or flash queue full), its dedup entry is cleared so the student can scan again.
-- Cooldown cd (500–30000 ms, default 3000 ms) still debounces consecutive identical decodes; the 10-minute student window is applied on top.
+- The camera tracks up to 64 presentations. A held code produces one event. Re-arm after absence for 900 ms and expiration of `cd` (500–30000 ms, default 3000 ms). A failed enqueue or flash write allows immediate retry.
 - Capture hand-off queue: 32 events. Flash queue /queue.jsonl: at most MAX_QUEUE_ITEMS = 500 events; review queue at most 200. One class of ~200 students therefore queues about 200 events, so a full offline session fits with margin.
-- Flush: the reference firmware sends up to 8 scans per POST /scans/batch (server maximum 20), so 200 queued scans drain in ~25 batches (≥10 at the server maximum). The server enforces no total pending limit.
+- Flush: the reference firmware sends up to 8 scans per POST /scans (server maximum 20), so 200 queued scans drain in ~25 batches (≥10 at the server maximum). The server enforces no total pending limit.
 - Web camera scanner (camera.tsx) keeps no offline queue; it applies an 8-second per-code cooldown (bounded to 512 tracked codes) on top of consecutive-code suppression.
-- Server-side duplicates remain harmless: receipts are idempotent per event_id, and a second scan of the same student in a session returns lready_recorded.
+- A new presentation can match another overlapping class. A network retry must reuse the original UUID.
+
 ## Offline queue and response handling
 
-Persist the event (`event_id`, `mssv`, `scanned_at_ms`) in flash before acknowledging it as queued. Once provisioned with a reliable UTC clock, the camera can capture and queue scans even while offline without needing to know which class is running. On reconnect, upload queued events oldest first (in batches via `POST /scans/batch` or individually via `POST /scans`). The server accepts delayed scans for up to 24 hours if their scan times fall from a scheduled session's opening time (inclusive) to its effective closing time (`min(closed, closes_at)`, exclusive).
+Persist the event (`event_id`, `mssv`, `scanned_at_ms`) in flash before acknowledging it as queued. Once provisioned with a reliable UTC clock, the camera can capture and queue scans even while offline without needing to know which class is running. On reconnect, upload queued events oldest first using `POST /scans`. Keep the original room and origin until the pending queue drains. The server accepts delayed scans for up to 24 hours if their scan times fall from a scheduled session's opening time (inclusive) to its effective closing time (`min(closed, closes_at)`, exclusive).
 
 | HTTP / JSON code | Firmware behavior |
 | --- | --- |
-| 200 / `recorded`, `already_recorded` (in `outcome`) | Remove the event from the queue and show the returned attendance status and `course_code`. |
+| 200 / `recorded`, `already_recorded` | Remove the confirmed event from pending storage. |
 | 401 / `invalid_token` | Keep the queue, stop sending with that token, and request a new setup QR for the same room. |
-| 400, 403, 413, 415 / `invalid_body` or 400 / `invalid_scan`, `invalid_batch` | Flag a firmware or configuration error for review. |
-| 404 / `wrong_session` | (Legacy `session_id` mode only) Set aside the event and refresh the session for new scans. |
+| Per-item 400 / `invalid_scan` | Persist in review before removal. If review storage fails, keep pending. |
 | 409 / `no_active_session` | Discard from pending queue and report that no scheduled class was open in this room at that timestamp (logged server-side; does not block the device review queue). |
-| 409 / `outside_session` | (Legacy `session_id` mode only) Discard from pending queue and show that the session did not accept that timestamp (logged server-side). |
 | 409 / `event_conflict` | Set aside the event in the review queue and flag unexpected reuse of a UUID. |
 | 422 / `student_not_enrolled` | Discard from pending queue and report that the MSSV is not enrolled (logged server-side; does not block the device review queue). |
 | 422 / `scan_expired` | Set aside the event in the review queue and report the reason. |
 | 422 / `clock_ahead` | Resynchronize the clock. Keep the original payload and flag the event for review if the capture timestamp is unreliable. |
-| Timeout, connection failure, 429, or 5xx | Keep the same event and retry with exponential backoff and jitter. Honor `Retry-After` when provided. |
+| Missing or ambiguous result, malformed reply, request failure, 429 or 5xx | Keep unresolved events and back off with jitter. For persistent envelope errors check server and firmware versions. |
 
 Error responses use `{"code":"…","error":"…"}`. For Wi-Fi or server errors, a local display can distinguish **Queued** from **Recorded**. The first accepted attendance row wins across webcam, manual input and camera submissions. Keep student identifiers off diagnostic logs and keep any review queue protected.

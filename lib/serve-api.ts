@@ -9,11 +9,9 @@ import {
   deviceBasePath,
   deviceClaim,
   deviceIssue,
-  deviceScan,
   deviceScanBatch,
   deviceSession,
   parseTelemetryHeaders,
-  recordCameraScanIssue,
   recordDeviceTelemetry,
 } from "./camera-device";
 
@@ -44,13 +42,13 @@ export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwn
     if(!db)throw new Error("DB binding unavailable");
     if (devicePath) {
       const route = url.pathname.slice(deviceBasePath.length);
-      if (route !== "/session" && route !== "/scans" && route !== "/scans/batch" && route !== "/claim") {
+      if (route !== "/session" && route !== "/scans" && route !== "/claim") {
         throw deviceIssue("not_found", 404, "Unknown device route.");
       }
       if (req.method !== (route === "/session" ? "GET" : "POST")) {
         throw deviceIssue("method_not_allowed", 405, "Incorrect HTTP method.");
       }
-      const telemetry = parseTelemetryHeaders(req, route === "/session" ? url : undefined);
+      const telemetry = parseTelemetryHeaders(req);
       if (route === "/claim") {
         let body;
         try {
@@ -64,34 +62,17 @@ export async function serveApi(req:Request, db:D1Database|undefined, verifiedOwn
       const access = await deviceAccess(db, req);
       if (route === "/session") {
         const data = await deviceSession(db, access, received);
-        await recordDeviceTelemetry(db, access.id, received, telemetry.pendingCount, telemetry.reviewCount);
+        await recordDeviceTelemetry(db, access, received, telemetry);
         return json(data);
       }
-      const maxBytes = route === "/scans/batch" ? 16384 : 2048;
       let body;
       try {
-        body = await readBody(req, maxBytes);
+        body = await readBody(req, 16384);
       } catch (error) {
         if (!(error instanceof RequestIssue)) throw error;
-        throw deviceIssue("invalid_body", error.status, `Send an application/json object of at most ${maxBytes} bytes.`);
+        throw deviceIssue("invalid_body", error.status, "Send an application/json object of at most 16384 bytes.");
       }
-      if (route === "/scans/batch") {
-        return json(await deviceScanBatch(db, access, body, received, telemetry));
-      }
-      try {
-        const out = await deviceScan(db, access, body, received);
-        await recordDeviceTelemetry(db, access.id, received, telemetry.pendingCount, telemetry.reviewCount);
-        return json(out);
-      } catch (error) {
-        if (!(error instanceof RequestIssue && error.status === 401)) {
-          if (error instanceof RequestIssue) {
-            const errCode = (error.extra as { code?: string })?.code || "invalid_scan";
-            await recordCameraScanIssue(db, access.id, body, error.status, errCode, error.message, received).catch(() => {});
-          }
-          await recordDeviceTelemetry(db, access.id, received, telemetry.pendingCount, telemetry.reviewCount).catch(() => {});
-        }
-        throw error;
-      }
+      return json(await deviceScanBatch(db, access, body, received, telemetry));
     }
     if(req.method!=="GET" && req.method!=="POST")return json({error:"Phương thức không hợp lệ."},405);
     if(url.pathname==="/api/account"){
