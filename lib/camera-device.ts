@@ -330,6 +330,30 @@ export async function deleteRoomData(db: D1Database, roomId: string) {
   return { deleted: roomId, detachedSessions };
 }
 
+export async function revokeRoomToken(db: D1Database, roomId: string, expectedRevision?: number) {
+  const [, result] = expectedRevision !== undefined
+    ? await db.batch([
+        db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=? AND EXISTS (SELECT 1 FROM camera_rooms WHERE id=? AND revision=?)")
+          .bind(roomId, roomId, expectedRevision),
+        db.prepare(
+          "UPDATE camera_rooms SET token_hash=NULL,token_issued=NULL,last_seen_at=NULL,last_clean_at=NULL,pending_count=NULL,review_count=NULL,revision=revision+1 " +
+          "WHERE id=? AND revision=?"
+        ).bind(roomId, expectedRevision),
+      ])
+    : await db.batch([
+        db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=?").bind(roomId),
+        db.prepare(
+          "UPDATE camera_rooms SET token_hash=NULL,token_issued=NULL,last_seen_at=NULL,last_clean_at=NULL,pending_count=NULL,review_count=NULL,revision=revision+1 " +
+          "WHERE id=?"
+        ).bind(roomId),
+      ]);
+  if (!result.meta.changes) {
+    throw expectedRevision !== undefined
+      ? new RequestIssue("Mã truy cập đã thay đổi. Hãy tải lại danh sách phòng.", 409)
+      : new RequestIssue("Không tìm thấy phòng học.", 404);
+  }
+}
+
 export async function changeCameraRoom(db: D1Database, owner: string, body: Input, now: number, isAdmin = false) {
   if (body.action === "create") {
     const label = typeof body.label === "string" ? body.label.trim() : "";
@@ -416,18 +440,20 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
   if (typeof body.revision !== "number" || !Number.isSafeInteger(body.revision)) {
     throw new RequestIssue("Hãy tải lại danh sách phòng.");
   }
-  const token = body.action === "issue"
-    ? "lqr_cam_" + Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("")
-    : null;
-  const hash = token ? await tokenHash(token) : null;
+  if (body.action === "revoke") {
+    await revokeRoomToken(db, id, body.revision);
+    return { roomId: id };
+  }
+  const token = "lqr_cam_" + Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+  const hash = await tokenHash(token);
   const [, result] = await db.batch([
     db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=? AND EXISTS (SELECT 1 FROM camera_rooms WHERE id=? AND revision=?)")
       .bind(id, id, body.revision),
     db.prepare("UPDATE camera_rooms SET token_hash=?,token_issued=?,last_seen_at=NULL,last_clean_at=NULL,pending_count=NULL,review_count=NULL,revision=revision+1 WHERE id=? AND revision=?")
-      .bind(hash, token ? now : null, id, body.revision),
+      .bind(hash, now, id, body.revision),
   ]);
   if (!result.meta.changes) throw new RequestIssue("Mã truy cập đã thay đổi. Hãy tải lại danh sách phòng.", 409);
-  return token ? { roomId: id, token } : { roomId: id };
+  return { roomId: id, token };
 }
 
 function invalidToken() {
@@ -656,6 +682,7 @@ async function deviceScan(db: D1Database, access: Access, body: Input, received:
   } catch (error) {
     const winner = await findReceipt();
     if (winner) return matchingReceipt(scan, winner);
+    if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=? AND token_hash=?").bind(access.id, access.hash).first()) throw invalidToken();
     throw error;
   }
 

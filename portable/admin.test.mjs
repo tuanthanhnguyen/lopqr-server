@@ -137,6 +137,42 @@ test("sysadmin role changes, password reset, sample purge, and cascade deletions
     assert.equal(roomCreated.status, 200);
     const roomId = roomCreated.data.roomId;
 
+    // Pair room via quick-pairing code, record clean telemetry, then revoke via sysadmin and verify telemetry resets.
+    const pairRes = await teacher.request(cameras, { action: "pair", roomId, revision: 0 });
+    assert.equal(pairRes.status, 200);
+    const claimReply = await serveApi(
+      new Request(base + "/api/v1/device/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Device-Queue": "0", "X-Device-Review": "0" },
+        body: JSON.stringify({ code: pairRes.data.code }),
+      }),
+      db, null, "admin-test"
+    );
+    assert.equal(claimReply.status, 200);
+    const { token: roomToken } = await claimReply.json();
+    const ovPaired = await rootAdmin.request(adminApi);
+    const pairedRoom = ovPaired.data.rooms.find(r => r.id === roomId);
+    assert.equal(pairedRoom.online, true);
+    assert.equal(pairedRoom.pendingCount, 0);
+    assert.equal(pairedRoom.reviewCount, 0);
+    assert.ok(pairedRoom.lastCleanAt > 0);
+
+    const revRes = await rootAdmin.request(adminApi, { action: "revoke_room_token", roomId });
+    assert.equal(revRes.status, 200);
+    const ovRevoked = await rootAdmin.request(adminApi);
+    const revokedRoom = ovRevoked.data.rooms.find(r => r.id === roomId);
+    assert.equal(revokedRoom.issuedAt, null);
+    assert.equal(revokedRoom.online, false);
+    assert.equal(revokedRoom.lastSeenAt, null);
+    assert.equal(revokedRoom.lastCleanAt, null);
+    assert.equal(revokedRoom.pendingCount, null);
+    assert.equal(revokedRoom.reviewCount, null);
+    const postRevokePing = await serveApi(
+      new Request(base + "/api/v1/device/session", { headers: { Authorization: "Bearer " + roomToken } }),
+      db, null, "admin-test"
+    );
+    assert.equal(postRevokePing.status, 401);
+
     // Overview detects 1 sample course.
     const ovBefore = await rootAdmin.request(adminApi);
     assert.equal(ovBefore.data.stats.sampleCourses, 1);
