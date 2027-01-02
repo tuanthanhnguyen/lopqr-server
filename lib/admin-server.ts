@@ -2,7 +2,7 @@ import type { AccountSession } from "./accounts";
 import { createPasswordDigest, parseAdminUsernames } from "./accounts";
 import { RequestIssue } from "./attendance-server";
 import type { UserRole } from "./attendance-types";
-import { deleteRoomData } from "./camera-device";
+import { deleteRoomData, revokeRoomToken } from "./camera-device";
 import { effectiveClose, isCameraOnline } from "./clock";
 
 export type AdminAccountRow = {
@@ -290,7 +290,6 @@ export async function adminAction(
     }
     await db.batch([
       db.prepare("DELETE FROM camera_scan_events WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.owner=?)").bind(target.owner),
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.owner=?)").bind(target.owner),
       db.prepare("DELETE FROM session_students WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.owner=?)").bind(target.owner),
       db.prepare("DELETE FROM sessions WHERE course_id IN (SELECT id FROM courses WHERE owner=?)").bind(target.owner),
       db.prepare("DELETE FROM students WHERE course_id IN (SELECT id FROM courses WHERE owner=?)").bind(target.owner),
@@ -309,7 +308,6 @@ export async function adminAction(
     }
     await db.batch([
       db.prepare("DELETE FROM camera_scan_events WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(courseId),
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(courseId),
       db.prepare("DELETE FROM session_students WHERE session_id IN (SELECT id FROM sessions WHERE course_id=?)").bind(courseId),
       db.prepare("DELETE FROM sessions WHERE course_id=?").bind(courseId),
       db.prepare("DELETE FROM students WHERE course_id=?").bind(courseId),
@@ -325,7 +323,6 @@ export async function adminAction(
     }
     await db.batch([
       db.prepare("DELETE FROM camera_scan_events WHERE session_id=?").bind(sessionId),
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id=?").bind(sessionId),
       db.prepare("DELETE FROM session_students WHERE session_id=?").bind(sessionId),
       db.prepare("DELETE FROM sessions WHERE id=?").bind(sessionId),
     ]);
@@ -342,11 +339,7 @@ export async function adminAction(
 
   if (action === "revoke_room_token") {
     const roomId = typeof body.roomId === "string" ? body.roomId : "";
-    const [, res] = await db.batch([
-      db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=?").bind(roomId),
-      db.prepare("UPDATE camera_rooms SET token_hash=NULL, token_issued=NULL, revision=revision+1 WHERE id=?").bind(roomId),
-    ]);
-    if (!res.meta.changes) throw new RequestIssue("Không tìm thấy phòng học.", 404);
+    await revokeRoomToken(db, roomId);
     return { roomId, revoked: true };
   }
 
@@ -355,7 +348,6 @@ export async function adminAction(
     if (sampleCount > 0) {
       await db.batch([
         db.prepare("DELETE FROM camera_scan_events WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.sample=1)"),
-        db.prepare("DELETE FROM camera_room_sessions WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.sample=1)"),
         db.prepare("DELETE FROM session_students WHERE session_id IN (SELECT s.id FROM sessions s JOIN courses c ON c.id=s.course_id WHERE c.sample=1)"),
         db.prepare("DELETE FROM sessions WHERE course_id IN (SELECT id FROM courses WHERE sample=1)"),
         db.prepare("DELETE FROM students WHERE course_id IN (SELECT id FROM courses WHERE sample=1)"),

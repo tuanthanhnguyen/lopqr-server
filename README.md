@@ -27,7 +27,7 @@ Cloudflare tạo kho dữ liệu mới cho lần triển khai này. Danh sách l
 
 - `components/attendance/` chứa giao diện, bảng điểm danh, nhập Excel và bộ quét webcam.
 - `lib/accounts.ts` quản lý mật khẩu đã băm và phiên đăng nhập. `lib/attendance-server.ts` đối chiếu sinh viên với buổi học.
-- `lib/camera-device.ts` xử lý API camera phòng học (xem `public/camera-api-v1.md`). Bộ quét webcam chống quét trùng cùng một mã trong 8 giây. Firmware ESP32 chỉ ghi một lần mỗi MSSV trong 10 phút, theo dõi tối đa 256 sinh viên và lưu tối đa 500 lượt quét chờ gửi, đủ cho lớp khoảng 200 sinh viên.
+- `lib/camera-device.ts` xử lý API camera phòng học (xem `public/camera-api-v1.md`). Bộ quét webcam chống quét trùng cùng một mã trong 8 giây. Firmware ESP32 tạo một sự kiện cho mỗi lần đưa mã vào khung hình. Sau khi mã biến mất ít nhất 900 ms và hết thời gian chờ (mặc định 3 giây), sinh viên có thể quét lại. Bộ nhớ flash lưu tối đa 500 lượt chờ gửi. Cả một lượt và nhiều lượt đều gửi qua `POST /api/v1/device/scans` với mảng `scans`.
 - `migrations/` chứa các lệnh tạo bảng. `portable/` chứa máy chủ Node/SQLite và điểm vào cho Cloudflare Worker.
 - Sau khi sửa, chạy `npm ci`, `npm run build`, `npm test`, rồi `npm start`.
 - Để công khai mã, tạo một repository GitHub **Public** và đưa nội dung thư mục dự án vào. Giữ các tệp giấy phép trong kho. Tệp dữ liệu `data/`, cấu hình riêng và bí mật đã có trong `.gitignore`.
@@ -38,3 +38,7 @@ Cloudflare tạo kho dữ liệu mới cho lần triển khai này. Danh sách l
 Mã của LớpQR dùng giấy phép MIT. Điều khoản cho thư viện và phông chữ kèm theo nằm trong `THIRD_PARTY/`, `public/vendor/` và `public/fonts/`.
 
 Tài liệu triển khai: [Cloudflare D1](https://developers.cloudflare.com/workers/wrangler/commands/d1/) và [workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/).
+
+## Kiểm thử đồng thời
+
+Chạy `npm run build` trước `npm test` để kiểm thử đúng mã nguồn đã đóng gói. Đặt `LOPQR_TEST_POSTGRES_URL` trỏ tới PostgreSQL thử nghiệm để chạy thêm kiểm thử tranh chấp UUID. Kiểm thử tạo và xóa một schema riêng. Không dùng cơ sở dữ liệu thật.

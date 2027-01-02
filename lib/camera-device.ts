@@ -63,19 +63,7 @@ export type DeviceTelemetry = {
   reviewCount: number | null;
 };
 
-type RoomSessionRow = {
-  id: string;
-  course_code: string;
-  opens_at_ms: number;
-  late_at_ms: number;
-  closes_at_ms: number | null;
-};
-
-type CandidateSession = RoomSessionRow & {
-  closed_at_ms: number | null;
-};
-
-type ScanInput = { event_id: string; session_id: string | null; mssv: string; scanned_at_ms: number };
+type ScanInput = { event_id: string; mssv: string; scanned_at_ms: number };
 type Receipt = {
   event_id: string;
   session_id: string;
@@ -158,61 +146,49 @@ export function deviceIssue(code: string, status: number, message: string) {
   return new RequestIssue(message, status, { code });
 }
 
-function parseNonNegInt(raw: unknown): number | null {
-  if (typeof raw === "number") {
-    return Number.isSafeInteger(raw) && raw >= 0 && raw <= 1000000 ? raw : null;
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!/^\d{1,7}$/.test(trimmed)) return null;
-    const n = Number(trimmed);
-    return Number.isSafeInteger(n) && n >= 0 && n <= 1000000 ? n : null;
-  }
-  return null;
+function parseNonNegInt(raw: string | null): number | null {
+  const value = raw?.trim();
+  if (!value || !/^\d{1,7}$/.test(value)) return null;
+  const count = Number(value);
+  return count <= 1000000 ? count : null;
 }
 
-export function parseTelemetryHeaders(req: Request, url?: URL): DeviceTelemetry {
-  const hPending = parseNonNegInt(req.headers.get("X-Device-Queue"));
-  const hReview = parseNonNegInt(req.headers.get("X-Device-Review"));
-  const qPending = url ? parseNonNegInt(url.searchParams.get("q")) : null;
-  const qReview = url ? parseNonNegInt(url.searchParams.get("r")) : null;
+export function parseTelemetryHeaders(req: Request): DeviceTelemetry {
   return {
-    pendingCount: hPending ?? qPending,
-    reviewCount: hReview ?? qReview,
+    pendingCount: parseNonNegInt(req.headers.get("X-Device-Queue")),
+    reviewCount: parseNonNegInt(req.headers.get("X-Device-Review")),
   };
 }
 
 export async function recordDeviceTelemetry(
-  db: D1Database,
-  roomId: string,
-  received: number,
-  pendingCount: number | null,
-  reviewCount: number | null
+  db: D1Database, access: Pick<Access, "id" | "hash">, received: number,
+  { pendingCount, reviewCount }: DeviceTelemetry
 ) {
+  // Only a complete snapshot can certify a clean queue. Ignore late or revoked reports.
+  const cleanAt = pendingCount === 0 && reviewCount === 0 ? received : null;
   await db.prepare(
-    "UPDATE camera_rooms SET " +
-    "last_seen_at=?," +
-    "pending_count=COALESCE(CAST(? AS INTEGER),pending_count)," +
-    "review_count=COALESCE(CAST(? AS INTEGER),review_count)," +
-    "last_clean_at=CASE WHEN COALESCE(CAST(? AS INTEGER),pending_count)=0 AND COALESCE(CAST(? AS INTEGER),review_count)=0 THEN ? ELSE last_clean_at END " +
-    "WHERE id=?"
-  ).bind(received, pendingCount, reviewCount, pendingCount, reviewCount, received, roomId).run();
+    "UPDATE camera_rooms SET last_seen_at=?, " +
+    "pending_count=COALESCE(CAST(? AS INTEGER),pending_count), " +
+    "review_count=COALESCE(CAST(? AS INTEGER),review_count), " +
+    "last_clean_at=COALESCE(?,last_clean_at) " +
+    "WHERE id=? AND token_hash=? AND (last_seen_at IS NULL OR last_seen_at<=?)"
+  ).bind(received, pendingCount, reviewCount, cleanAt, access.id, access.hash, received).run();
 }
 
-export async function recordCameraScanIssue(
+async function recordCameraScanIssue(
   db: D1Database,
   roomId: string,
-  rawScan: Input | null,
+  rawScan: Input,
   httpStatus: number,
   code: string,
   error: string,
   received: number
 ) {
-  const rawEv = rawScan && typeof rawScan.event_id === "string" ? rawScan.event_id.trim() : "";
+  const rawEv = typeof rawScan.event_id === "string" ? rawScan.event_id.trim() : "";
   const eventId = rawEv ? rawEv.slice(0, 64) : null;
-  const rawMssv = rawScan && typeof rawScan.mssv === "string" ? cleanMssv(rawScan.mssv) : "";
+  const rawMssv = typeof rawScan.mssv === "string" ? cleanMssv(rawScan.mssv) : "";
   const mssv = rawMssv ? rawMssv.slice(0, 32) : null;
-  const rawTs = rawScan?.scanned_at_ms;
+  const rawTs = rawScan.scanned_at_ms;
   const scannedAtMs = typeof rawTs === "number" && Number.isSafeInteger(rawTs) && rawTs > 0 ? rawTs : null;
   const id = crypto.randomUUID();
   await db.batch([
@@ -338,13 +314,36 @@ export async function deleteRoomData(db: D1Database, roomId: string) {
   const detachedSessions = row?.n ?? 0;
   await db.batch([
     db.prepare("UPDATE sessions SET room_id=NULL WHERE room_id=?").bind(roomId),
-    db.prepare("DELETE FROM camera_room_sessions WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_scan_events WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_scan_issues WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=?").bind(roomId),
     db.prepare("DELETE FROM camera_rooms WHERE id=?").bind(roomId),
   ]);
   return { deleted: roomId, detachedSessions };
+}
+
+export async function revokeRoomToken(db: D1Database, roomId: string, expectedRevision?: number) {
+  const [, result] = expectedRevision !== undefined
+    ? await db.batch([
+        db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=? AND EXISTS (SELECT 1 FROM camera_rooms WHERE id=? AND revision=?)")
+          .bind(roomId, roomId, expectedRevision),
+        db.prepare(
+          "UPDATE camera_rooms SET token_hash=NULL,token_issued=NULL,last_seen_at=NULL,last_clean_at=NULL,pending_count=NULL,review_count=NULL,revision=revision+1 " +
+          "WHERE id=? AND revision=?"
+        ).bind(roomId, expectedRevision),
+      ])
+    : await db.batch([
+        db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=?").bind(roomId),
+        db.prepare(
+          "UPDATE camera_rooms SET token_hash=NULL,token_issued=NULL,last_seen_at=NULL,last_clean_at=NULL,pending_count=NULL,review_count=NULL,revision=revision+1 " +
+          "WHERE id=?"
+        ).bind(roomId),
+      ]);
+  if (!result.meta.changes) {
+    throw expectedRevision !== undefined
+      ? new RequestIssue("Mã truy cập đã thay đổi. Hãy tải lại danh sách phòng.", 409)
+      : new RequestIssue("Không tìm thấy phòng học.", 404);
+  }
 }
 
 export async function changeCameraRoom(db: D1Database, owner: string, body: Input, now: number, isAdmin = false) {
@@ -388,21 +387,6 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
     return deleteRoomData(db, id);
   }
 
-  if (body.action === "assign") {
-    const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
-    const session = await db.prepare(
-      "SELECT s.id,s.closed FROM sessions s JOIN courses c ON c.id=s.course_id WHERE s.id=? AND c.owner=?"
-    ).bind(sessionId, owner).first<{ id: string; closed: number | null }>();
-    if (!session) throw new RequestIssue("Không tìm thấy buổi điểm danh.", 404);
-    if (session.closed !== null) throw new RequestIssue("Buổi học đã đóng.", 409);
-    const [, updated] = await db.batch([
-      db.prepare("DELETE FROM camera_room_sessions WHERE session_id=?").bind(sessionId),
-      db.prepare("UPDATE sessions SET room_id=? WHERE id=? AND closed IS NULL").bind(id, sessionId),
-    ]);
-    if (!updated.meta.changes) throw new RequestIssue("Buổi học đã đóng.", 409);
-    return { roomId: id, sessionId };
-  }
-
   if (body.action === "clear_issues") {
     await db.batch([
       db.prepare("DELETE FROM camera_scan_issues WHERE room_id=?").bind(id),
@@ -431,22 +415,12 @@ export async function changeCameraRoom(db: D1Database, owner: string, body: Inpu
     return { roomId: id, code, expiresAt, ...(config ? { config } : {}) };
   }
 
-  if (body.action !== "issue" && body.action !== "revoke") throw new RequestIssue("Thao tác không hợp lệ.");
+  if (body.action !== "revoke") throw new RequestIssue("Thao tác không hợp lệ.");
   if (typeof body.revision !== "number" || !Number.isSafeInteger(body.revision)) {
     throw new RequestIssue("Hãy tải lại danh sách phòng.");
   }
-  const token = body.action === "issue"
-    ? "lqr_cam_" + Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("")
-    : null;
-  const hash = token ? await tokenHash(token) : null;
-  const [, result] = await db.batch([
-    db.prepare("DELETE FROM camera_pairing_codes WHERE room_id=? AND EXISTS (SELECT 1 FROM camera_rooms WHERE id=? AND revision=?)")
-      .bind(id, id, body.revision),
-    db.prepare("UPDATE camera_rooms SET token_hash=?,token_issued=?,revision=revision+1 WHERE id=? AND revision=?")
-      .bind(hash, token ? now : null, id, body.revision),
-  ]);
-  if (!result.meta.changes) throw new RequestIssue("Mã truy cập đã thay đổi. Hãy tải lại danh sách phòng.", 409);
-  return token ? { roomId: id, token } : { roomId: id };
+  await revokeRoomToken(db, id, body.revision);
+  return { roomId: id };
 }
 
 function invalidToken() {
@@ -463,39 +437,12 @@ export async function deviceAccess(db: D1Database, req: Request): Promise<Access
   return { id: room.id, label: room.label, hash, reviewClearedAt: room.reviewClearedAt };
 }
 
-export async function deviceSession(db: D1Database, access: Access, now: number) {
-  let active = await db.prepare(
-    "SELECT s.id,c.code AS course_code,s.starts AS opens_at_ms,s.late AS late_at_ms,s.closes_at AS closes_at_ms " +
-    "FROM sessions s JOIN courses c ON c.id=s.course_id " +
-    "WHERE s.room_id=? AND s.closed IS NULL AND (s.closes_at IS NULL OR s.closes_at>?) AND s.starts<=? " +
-    "ORDER BY s.starts DESC,s.id ASC LIMIT 1"
-  ).bind(access.id, now, now).first<RoomSessionRow>();
-
-  let state: "open" | "scheduled" = "open";
-  if (!active) {
-    active = await db.prepare(
-      "SELECT s.id,c.code AS course_code,s.starts AS opens_at_ms,s.late AS late_at_ms,s.closes_at AS closes_at_ms " +
-      "FROM sessions s JOIN courses c ON c.id=s.course_id " +
-      "WHERE s.room_id=? AND s.closed IS NULL AND (s.closes_at IS NULL OR s.closes_at>?) AND s.starts>? " +
-      "ORDER BY s.starts ASC,s.id ASC LIMIT 1"
-    ).bind(access.id, now, now).first<RoomSessionRow>();
-    state = "scheduled";
-  }
-
+export function deviceSession(access: Access, now: number) {
   return {
     room: { id: access.id, label: access.label },
     server_time_ms: now,
     max_delay_ms: maxDelayMs,
-    mode: "room_schedule",
     ...(access.reviewClearedAt !== null ? { review_cleared_at_ms: access.reviewClearedAt } : {}),
-    session: active === null ? null : {
-      id: active.id,
-      course_code: active.course_code,
-      opens_at_ms: active.opens_at_ms,
-      late_at_ms: active.late_at_ms,
-      ...(active.closes_at_ms !== null ? { closes_at_ms: active.closes_at_ms } : {}),
-      state,
-    },
   };
 }
 
@@ -504,7 +451,7 @@ export async function deviceClaim(
   body: Input,
   received: number,
   ip: string,
-  telemetry?: DeviceTelemetry
+  telemetry: DeviceTelemetry
 ) {
   const span = 10 * 60 * 1000;
   const bucket = "device-claim:" + await tokenHash(ip) + ":" + Math.floor(received / span);
@@ -560,7 +507,7 @@ export async function deviceClaim(
       "UPDATE camera_pairing_codes SET consumed_at=? WHERE code_hash=? AND consumed_at IS NULL AND expires_at>?"
     ).bind(received, codeHash, received),
     db.prepare(
-      "UPDATE camera_rooms SET token_hash=?,token_issued=?,revision=revision+1 WHERE id=? " +
+      "UPDATE camera_rooms SET token_hash=?,token_issued=?,last_seen_at=NULL,last_clean_at=NULL,pending_count=NULL,review_count=NULL,revision=revision+1 WHERE id=? " +
       "AND EXISTS (SELECT 1 FROM camera_pairing_codes WHERE code_hash=? AND consumed_at=?)"
     ).bind(hash, received, row.room_id, codeHash, received),
   ]);
@@ -569,8 +516,8 @@ export async function deviceClaim(
     throw deviceIssue("invalid_pairing_code", 401, "Pairing code is invalid or expired.");
   }
 
-  const sessionData = await deviceSession(db, { id: row.room_id, label: row.label, hash, reviewClearedAt: row.reviewClearedAt }, received);
-  await recordDeviceTelemetry(db, row.room_id, received, telemetry?.pendingCount ?? null, telemetry?.reviewCount ?? null);
+  const sessionData = deviceSession({ id: row.room_id, label: row.label, hash, reviewClearedAt: row.reviewClearedAt }, received);
+  await recordDeviceTelemetry(db, { id: row.room_id, hash }, received, telemetry);
 
   let config: DeviceSetupConfig | null = null;
   if (row.config_json) {
@@ -589,20 +536,18 @@ export async function deviceClaim(
 }
 
 function parseScan(body: Input): ScanInput {
-  const { event_id, session_id, mssv, scanned_at_ms } = body;
+  const { event_id, mssv, scanned_at_ms } = body;
   const student = typeof mssv === "string" ? cleanMssv(mssv) : "";
-  const hasSession = session_id !== undefined && session_id !== null && session_id !== "";
   if (
     typeof event_id !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(event_id) ||
-    (hasSession && (typeof session_id !== "string" || session_id.length > 128)) ||
+    "session_id" in body ||
     !validMssv(student) ||
     typeof scanned_at_ms !== "number" || !Number.isSafeInteger(scanned_at_ms) || scanned_at_ms <= 0
   ) {
-    throw deviceIssue("invalid_scan", 400, "Provide a UUIDv4 event_id, MSSV string, Unix timestamp in milliseconds, and optional session_id.");
+    throw deviceIssue("invalid_scan", 400, "Provide a UUIDv4 event_id, MSSV string and Unix timestamp in milliseconds. Omit session_id.");
   }
   return {
     event_id: event_id.toLowerCase(),
-    session_id: hasSession ? (session_id as string) : null,
     mssv: student,
     scanned_at_ms,
   };
@@ -610,7 +555,6 @@ function parseScan(body: Input): ScanInput {
 
 function matchingReceipt(scan: ScanInput, receipt: Receipt) {
   if (
-    (scan.session_id !== null && scan.session_id !== receipt.session_id) ||
     scan.mssv !== receipt.mssv ||
     scan.scanned_at_ms !== receipt.scanned_at_ms
   ) {
@@ -623,9 +567,9 @@ const receiptInsertFields = "event_id,session_id,mssv,scanned_at_ms,outcome,stat
 const receiptSelectFields =
   "e.event_id,e.session_id,c.code AS course_code,e.mssv,e.scanned_at_ms,e.outcome,e.status,e.attendance_scanned_at_ms,e.received_at_ms";
 
-export async function deviceScan(db: D1Database, access: Access, body: Input, received: number) {
+async function deviceScan(db: D1Database, access: Access, body: Input, received: number) {
   const scan = parseScan(body);
-  const { event_id, session_id, mssv, scanned_at_ms } = scan;
+  const { event_id, mssv, scanned_at_ms } = scan;
   const findReceipt = () => db.prepare(
     "SELECT " + receiptSelectFields + " FROM camera_scan_events e " +
     "LEFT JOIN sessions s ON s.id=e.session_id LEFT JOIN courses c ON c.id=s.course_id " +
@@ -639,114 +583,53 @@ export async function deviceScan(db: D1Database, access: Access, body: Input, re
   if (scanned_at_ms < received - maxDelayMs) throw deviceIssue("scan_expired", 422, "The scan is older than 24 hours.");
   const time = Math.min(scanned_at_ms, received);
 
-  if (session_id === null) {
-    const candidates = (await db.prepare(
-      "SELECT s.id,c.code AS course_code,s.starts AS opens_at_ms,s.late AS late_at_ms," +
-      "s.closes_at AS closes_at_ms,s.closed AS closed_at_ms " +
-      "FROM sessions s JOIN courses c ON c.id=s.course_id " +
-      "WHERE s.room_id=? AND s.starts<=? AND (s.closes_at IS NULL OR ?<s.closes_at) AND (s.closed IS NULL OR ?<s.closed) " +
-      "ORDER BY s.starts DESC,s.id ASC"
-    ).bind(access.id, time, time, time).all<CandidateSession>()).results;
+  // Prefer an unmarked enrollment, then the newest matching class. A LEFT JOIN
+  // distinguishes an empty room from a student absent from every open roster.
+  const target = await db.prepare(
+    "SELECT s.id,s.late,m.mssv FROM sessions s " +
+    "LEFT JOIN session_students m ON m.session_id=s.id AND m.mssv=? " +
+    "WHERE s.room_id=? AND s.starts<=? AND (s.closes_at IS NULL OR ?<s.closes_at) AND (s.closed IS NULL OR ?<s.closed) " +
+    "ORDER BY (m.mssv IS NULL), (m.scanned IS NOT NULL), s.starts DESC, s.id ASC LIMIT 1"
+  ).bind(mssv, access.id, time, time, time).first<{ id: string; late: number; mssv: string | null }>();
 
-    if (!candidates.length) {
-      if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=? AND token_hash=?").bind(access.id, access.hash).first()) {
-        throw invalidToken();
-      }
-      throw deviceIssue("no_active_session", 409, "No scheduled class is open in this room at that time.");
-    }
-
-    const placeholders = candidates.map(() => "?").join(",");
-    const enrollments = (await db.prepare(
-      "SELECT session_id,scanned FROM session_students WHERE mssv=? AND session_id IN (" + placeholders + ")"
-    ).bind(mssv, ...candidates.map(c => c.id)).all<{ session_id: string; scanned: number | null }>()).results;
-
-    if (!enrollments.length) {
-      throw deviceIssue("student_not_enrolled", 422, "The MSSV is not enrolled in any class open in this room.");
-    }
-
-    const enrolledMap = new Map(enrollments.map(e => [e.session_id, e.scanned]));
-    const matched = candidates.filter(c => enrolledMap.has(c.id));
-    const target = matched.find(c => enrolledMap.get(c.id) === null) ?? matched[0];
-
-    const roomWindow =
-      "FROM sessions s JOIN camera_rooms r ON r.id=s.room_id " +
-      "WHERE r.id=? AND r.token_hash=? AND s.id=? AND s.starts<=? " +
-      "AND (s.closes_at IS NULL OR s.closes_at>?) AND (s.closed IS NULL OR s.closed>?)";
-    const windowParams = [access.id, access.hash, target.id, time, time, time];
-    const [, insert] = await db.batch([
-      db.prepare(
-        "UPDATE session_students SET scanned=?,received=?,status=?,device_event_id=? " +
-        "WHERE session_id=? AND mssv=? AND scanned IS NULL AND EXISTS (SELECT 1 " + roomWindow + ") " +
-        "AND NOT EXISTS (SELECT 1 FROM camera_scan_events WHERE room_id=? AND event_id=?)"
-      ).bind(time, received, time >= target.late_at_ms ? "late" : "ontime", event_id, target.id, mssv, ...windowParams, access.id, event_id),
-      db.prepare(
-        "INSERT INTO camera_scan_events(room_id," + receiptInsertFields + ") " +
-        "SELECT ?,?,m.session_id,m.mssv,?,CASE WHEN m.device_event_id=? THEN 'recorded' ELSE 'already_recorded' END,m.status,m.scanned,m.received " +
-        "FROM session_students m WHERE m.session_id=? AND m.mssv=? AND m.scanned IS NOT NULL AND EXISTS (SELECT 1 " +
-        roomWindow + ") ON CONFLICT(room_id,event_id) DO NOTHING"
-      ).bind(access.id, event_id, scanned_at_ms, event_id, target.id, mssv, ...windowParams),
-    ]);
-
-    const receipt = await findReceipt();
-    if (receipt) return matchingReceipt(scan, receipt);
+  if (!target?.mssv) {
     if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=? AND token_hash=?").bind(access.id, access.hash).first()) throw invalidToken();
-    if (insert.meta.changes) throw new Error("Device receipt missing after insertion");
-    throw deviceIssue("no_active_session", 409, "No scheduled class is open in this room at that time.");
-  }
-
-  // Legacy mode when an explicit session_id is supplied by older firmware.
-  const session = await db.prepare(
-    "SELECT s.id,s.starts AS opens_at_ms,s.late AS late_at_ms,s.closes_at AS closes_at_ms,s.closed AS closed_at_ms,a.assigned_at AS assigned_at_ms " +
-    "FROM sessions s LEFT JOIN camera_room_sessions a ON a.session_id=s.id AND a.room_id=? " +
-    "WHERE s.id=? AND (s.room_id=? OR a.room_id=?)"
-  ).bind(access.id, session_id, access.id, access.id).first<{
-    id: string;
-    opens_at_ms: number;
-    late_at_ms: number;
-    closes_at_ms: number | null;
-    closed_at_ms: number | null;
-    assigned_at_ms: number | null;
-  }>();
-  if (!session) throw deviceIssue("wrong_session", 404, "This session is not assigned to the classroom.");
-  const opensAt = session.assigned_at_ms !== null
-    ? Math.max(session.opens_at_ms, session.assigned_at_ms)
-    : session.opens_at_ms;
-  if (
-    time < opensAt ||
-    (session.closes_at_ms !== null && time >= session.closes_at_ms) ||
-    (session.closed_at_ms !== null && time >= session.closed_at_ms)
-  ) {
-    throw deviceIssue("outside_session", 409, "The scan timestamp is outside the classroom session.");
+    if (!target) throw deviceIssue("no_active_session", 409, "No scheduled class is open in this room at that time.");
+    throw deviceIssue("student_not_enrolled", 422, "The MSSV is not enrolled in any class open in this room.");
   }
 
   const roomWindow =
-    "FROM sessions s JOIN camera_rooms r ON r.id=? LEFT JOIN camera_room_sessions a ON a.session_id=s.id AND a.room_id=r.id " +
-    "WHERE r.token_hash=? AND s.id=? AND (s.room_id=r.id OR a.room_id=r.id) " +
-    "AND s.starts<=? AND (a.assigned_at IS NULL OR a.assigned_at<=?) " +
+    "FROM sessions s JOIN camera_rooms r ON r.id=s.room_id " +
+    "WHERE r.id=? AND r.token_hash=? AND s.id=? AND s.starts<=? " +
     "AND (s.closes_at IS NULL OR s.closes_at>?) AND (s.closed IS NULL OR s.closed>?)";
-  const windowParams = [access.id, access.hash, session_id, time, time, time, time];
-  // The roster update and receipt are transactional. A competing webcam scan or device event can only win once.
-  const [, insert] = await db.batch([
-    db.prepare(
-      "UPDATE session_students SET scanned=?,received=?,status=?,device_event_id=? " +
-      "WHERE session_id=? AND mssv=? AND scanned IS NULL AND EXISTS (SELECT 1 " + roomWindow + ") " +
-      "AND NOT EXISTS (SELECT 1 FROM camera_scan_events WHERE room_id=? AND event_id=?)"
-    ).bind(time, received, time >= session.late_at_ms ? "late" : "ontime", event_id, session_id, mssv, ...windowParams, access.id, event_id),
-    db.prepare(
-      "INSERT INTO camera_scan_events(room_id," + receiptInsertFields + ") " +
-      "SELECT ?,?,m.session_id,m.mssv,?,CASE WHEN m.device_event_id=? THEN 'recorded' ELSE 'already_recorded' END,m.status,m.scanned,m.received " +
-      "FROM session_students m WHERE m.session_id=? AND m.mssv=? AND m.scanned IS NOT NULL AND EXISTS (SELECT 1 " +
-      roomWindow + ") ON CONFLICT(room_id,event_id) DO NOTHING"
-    ).bind(access.id, event_id, scanned_at_ms, event_id, session_id, mssv, ...windowParams),
-  ]);
+  const windowParams = [access.id, access.hash, target.id, time, time, time];
+
+  // The unique receipt insert MUST fail the transaction on a race. Ignoring
+  // that conflict could commit a second student's attendance on PostgreSQL.
+  try {
+    await db.batch([
+      db.prepare(
+        "UPDATE session_students SET scanned=?,received=?,status=?,device_event_id=? " +
+        "WHERE session_id=? AND mssv=? AND scanned IS NULL AND EXISTS (SELECT 1 " + roomWindow + ")"
+      ).bind(time, received, time >= target.late ? "late" : "ontime", event_id, target.id, mssv, ...windowParams),
+      db.prepare(
+        "INSERT INTO camera_scan_events(room_id," + receiptInsertFields + ") " +
+        "SELECT ?,?,m.session_id,m.mssv,?,CASE WHEN m.device_event_id=? THEN 'recorded' ELSE 'already_recorded' END,m.status,m.scanned,m.received " +
+        "FROM session_students m WHERE m.session_id=? AND m.mssv=? AND m.scanned IS NOT NULL " +
+        "AND (m.device_event_id=? OR EXISTS (SELECT 1 " + roomWindow + "))"
+      ).bind(access.id, event_id, scanned_at_ms, event_id, target.id, mssv, event_id, ...windowParams),
+    ]);
+  } catch (error) {
+    const winner = await findReceipt();
+    if (winner) return matchingReceipt(scan, winner);
+    if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=? AND token_hash=?").bind(access.id, access.hash).first()) throw invalidToken();
+    throw error;
+  }
 
   const receipt = await findReceipt();
   if (receipt) return matchingReceipt(scan, receipt);
   if (!await db.prepare("SELECT id FROM camera_rooms WHERE id=? AND token_hash=?").bind(access.id, access.hash).first()) throw invalidToken();
-  const member = await db.prepare("SELECT 1 FROM session_students WHERE session_id=? AND mssv=?").bind(session_id, mssv).first();
-  if (!member) throw deviceIssue("student_not_enrolled", 422, "The MSSV is not enrolled in this session.");
-  if (insert.meta.changes) throw new Error("Device receipt missing after insertion");
-  throw deviceIssue("outside_session", 409, "The scan timestamp is outside the classroom session.");
+  throw deviceIssue("no_active_session", 409, "No scheduled class is open in this room at that time.");
 }
 
 export async function deviceScanBatch(
@@ -754,7 +637,7 @@ export async function deviceScanBatch(
   access: Access,
   body: Input,
   received: number,
-  headerTelemetry?: DeviceTelemetry
+  telemetry: DeviceTelemetry
 ) {
   const scans = body.scans;
   if (!Array.isArray(scans) || scans.length < 1 || scans.length > 20) {
@@ -762,25 +645,8 @@ export async function deviceScanBatch(
   }
 
   const results: BatchResultItem[] = [];
-  // Byte-identical repeats inside one batch (rapid duplicate events) reuse the first outcome without extra DB work.
-  const seen = new Map<string, BatchResultItem>();
   for (const item of scans) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      const msg = "Provide a UUIDv4 event_id, MSSV string, Unix timestamp in milliseconds, and optional session_id.";
-      results.push({
-        event_id: "",
-        http_status: 400,
-        code: "invalid_scan",
-        error: msg,
-      });
-      await recordCameraScanIssue(db, access.id, null, 400, "invalid_scan", msg, received).catch(() => {});
-      continue;
-    }
-    const record = item as Input;
-    const dupKey = typeof record.event_id === "string" ? JSON.stringify(record) : null;
-    const dupHit = dupKey === null ? undefined : seen.get(dupKey);
-    if (dupHit) { results.push(dupHit); continue; }
-    const before = results.length;
+    const record: Input = item && typeof item === "object" && !Array.isArray(item) ? item : {};
     try {
       const receipt = await deviceScan(db, access, record, received);
       results.push({
@@ -808,18 +674,9 @@ export async function deviceScanBatch(
         throw err;
       }
     }
-    if (dupKey !== null && results.length > before) seen.set(dupKey, results[results.length - 1]);
   }
 
-  const bodyPending = parseNonNegInt(body.pending_after);
-  const bodyReview = parseNonNegInt(body.review_count);
-  await recordDeviceTelemetry(
-    db,
-    access.id,
-    received,
-    bodyPending ?? headerTelemetry?.pendingCount ?? null,
-    bodyReview ?? headerTelemetry?.reviewCount ?? null
-  );
+  await recordDeviceTelemetry(db, access, received, telemetry);
   return {
     server_time_ms: received,
     ...(access.reviewClearedAt !== null ? { review_cleared_at_ms: access.reviewClearedAt } : {}),

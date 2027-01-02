@@ -22,6 +22,19 @@ function client(db) {
   };
 }
 
+async function submitOne(esp, data, token) {
+  const response = await esp(devices + "/scans", { scans: [data] }, token);
+  if (response.status !== 200) return response;
+  assert.equal(response.body.results.length, 1);
+  const [body] = response.body.results;
+  return { status: body.http_status, body };
+}
+
+async function pairRoom(teacher, esp, roomId, revision, extraHeaders) {
+  const { code } = await success(teacher(admin, { action: "pair", roomId, revision }));
+  return success(esp(devices + "/claim", { code }, null, extraHeaders));
+}
+
 async function success(reply) {
   const { status, body } = await reply;
   assert.equal(status, 200, JSON.stringify(body));
@@ -50,7 +63,8 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     assert.equal((await otherTeacher(admin, { action: "create", label: "d3-302" })).status, 409);
     assert.ok((await success(otherTeacher(admin))).rooms.some(r => r.id === roomId));
 
-    const { token } = await success(teacher(admin, { action: "issue", roomId, revision: 0 }));
+    assert.equal((await teacher(admin, { action: "issue", roomId, revision: 0 })).status, 400);
+    const { token } = await pairRoom(teacher, esp, roomId, 0);
     assert.match(token, /^lqr_cam_[a-f0-9]{64}$/);
     assert.ok(!JSON.stringify((await teacher(admin)).body).includes(token));
     assert.equal((await esp(admin, null, token)).status, 401);
@@ -58,35 +72,33 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     assert.equal((await teacher(devices + "/session")).status, 401);
     const initial = await success(esp(devices + "/session", null, token));
     assert.equal(initial.room.id, roomId);
-    assert.equal(initial.mode, "room_schedule");
-    assert.equal(initial.session, null);
+    assert.equal(initial.room.label, "D3-302");
+    assert.ok(initial.server_time_ms > 0);
+    assert.equal(initial.session, undefined);
+    assert.equal(initial.mode, undefined);
 
     const now = Date.now();
+    const opensAt = now - 60000;
     const students = ["00123", "00124", "00125", "00126", "00127"].map(mssv => ({ mssv, name: "Test student " + mssv, group: "ET1" }));
     const create = (code, starts, late, extra = {}) =>
       teacher(attendance, { action: "create", code, students, hours: { starts, late, ...extra } });
-    const { sessionId, courseId } = await success(create("MI1041", now - 60000, now + 20000));
-    await success(teacher(admin, { action: "assign", roomId, sessionId }));
-    // Another teacher cannot assign someone else's session.
-    assert.equal((await otherTeacher(admin, { action: "assign", roomId, sessionId })).status, 404);
-    const { sessionId: next } = await success(create("MI1042", now + 120000, now + 180000, { roomId: secondRoom }));
-    const { token: secondToken } = await success(teacher(admin, { action: "issue", roomId: secondRoom, revision: 0 }));
-    const current = await success(esp(devices + "/session", null, token));
-    assert.equal(current.session.id, sessionId);
-    assert.equal(current.session.state, "open");
-    const secondCurrent = await success(esp(devices + "/session", null, secondToken));
-    assert.equal(secondCurrent.session.id, next);
-    assert.equal(secondCurrent.session.state, "scheduled");
+    const { sessionId, courseId } = await success(create("MI1041", opensAt, now + 20000, { roomId }));
+    // Obsolete assign action is removed.
+    assert.equal((await teacher(admin, { action: "assign", roomId, sessionId })).status, 400);
+    await success(create("MI1042", now + 120000, now + 180000, { roomId: secondRoom }));
+    const { token: secondToken } = await pairRoom(teacher, esp, secondRoom, 0);
 
-    // Legacy explicit session_id scan checks.
-    const scan = { event_id: crypto.randomUUID(), session_id: sessionId, mssv: "00123", scanned_at_ms: current.session.opens_at_ms };
-    const submit = (data, bearer = token) => esp(devices + "/scans", data, bearer);
-    assert.equal((await submit(scan, secondToken)).body.code, "wrong_session");
+    const scan = { event_id: crypto.randomUUID(), mssv: "00123", scanned_at_ms: opensAt };
+    const submit = (data, bearer = token) => submitOne(esp, data, bearer);
+    assert.equal((await esp(devices + "/scans", scan, token)).body.code, "invalid_batch");
+    assert.equal((await esp(devices + "/scans/batch", { scans: [scan] }, token)).status, 404);
+    assert.equal((await submit({ ...scan, session_id: sessionId })).body.code, "invalid_scan");
+    assert.equal((await submit(scan, secondToken)).body.code, "no_active_session");
     assert.equal((await submit({ ...scan, mssv: 123 })).body.code, "invalid_scan");
     assert.equal((await submit({ ...scan, mssv: "00000" })).body.code, "student_not_enrolled");
     assert.equal((await submit({ ...scan, scanned_at_ms: now + 30000 })).body.code, "clock_ahead");
     assert.equal((await submit({ ...scan, scanned_at_ms: now - 90000000 })).body.code, "scan_expired");
-    assert.equal((await submit({ ...scan, scanned_at_ms: scan.scanned_at_ms - 1 })).body.code, "outside_session");
+    assert.equal((await submit({ ...scan, scanned_at_ms: scan.scanned_at_ms - 1 })).body.code, "no_active_session");
 
     const both = await Promise.all([success(submit(scan)), success(submit(scan))]);
     assert.deepEqual(both[0], both[1]);
@@ -118,23 +130,23 @@ test("classroom authorization, provisioning rotation, and idempotent attendance 
     const closedResult = await success(teacher(attendance, { action: "close", sessionId }));
     assert.equal(closedResult.cacheFlagged, false);
     const closed = db.prepare("SELECT closed FROM sessions WHERE id=?").bind(sessionId).first().closed;
-    assert.equal((await success(esp(devices + "/session", null, token))).session, null);
+    assert.equal((await success(esp(devices + "/session", null, token))).session, undefined);
     const queued = { ...scan, event_id: crypto.randomUUID(), mssv: "00125" };
     const delayed = await success(submit(queued));
     assert.equal(delayed.status, "late");
     assert.equal(delayed.outcome, "recorded");
     assert.ok(delayed.received_at_ms >= closed);
     assert.deepEqual(await success(submit(scan)), receipt);
-    assert.equal((await submit({ ...queued, event_id: crypto.randomUUID(), mssv: "00126", scanned_at_ms: closed })).body.code, "outside_session");
+    assert.equal((await submit({ ...queued, event_id: crypto.randomUUID(), mssv: "00126", scanned_at_ms: closed })).body.code, "no_active_session");
 
-    const { sessionId: following } = await success(create("MI1043", now + 120000, now + 180000, { roomId }));
-    assert.equal((await success(esp(devices + "/session", null, token))).session.id, following);
+    await success(create("MI1043", now + 120000, now + 180000, { roomId }));
+    assert.equal((await success(esp(devices + "/session", null, token))).room.id, roomId);
     assert.deepEqual(await success(submit(queued)), delayed);
     const snapshot = await success(teacher(attendance + "?course=" + courseId + "&session=" + sessionId));
     assert.equal(snapshot.members.find(member => member.mssv === "00125").status, "late");
 
-    // Another instructor can rotate and revoke a shared room token with optimistic locking.
-    const rotated = await success(otherTeacher(admin, { action: "issue", roomId, revision: 1 }));
+    // Another instructor can rotate (via pair+claim) and revoke a shared room token with optimistic locking.
+    const rotated = await pairRoom(otherTeacher, esp, roomId, 1);
     assert.notEqual(rotated.token, token);
     assert.equal((await submit(scan)).status, 401);
     assert.deepEqual(await success(submit(scan, rotated.token)), receipt);
@@ -158,22 +170,20 @@ test("room-schedule scans without session_id, overlapping check-in windows, and 
     await success(teacherB("/api/account", { action: "register", username: "sched.b", password }));
 
     const { roomId } = await success(teacherA(admin, { action: "create", label: "D9-103" }));
-    const { token } = await success(teacherA(admin, { action: "issue", roomId, revision: 0 }));
-    const submit = (data, bearer = token) => esp(devices + "/scans", data, bearer);
+    const { token } = await pairRoom(teacherA, esp, roomId, 0);
+    const submit = (data, bearer = token) => submitOne(esp, data, bearer);
 
     const now = Date.now();
     // Future class only -> scanning now must return 409 no_active_session.
-    const future = await success(teacherA(attendance, {
+    await success(teacherA(attendance, {
       action: "create",
       code: "FUTURE1",
       students: [{ mssv: "S0001", name: "Student One", group: "ET1" }],
       hours: { starts: now + 3600000, late: now + 4500000, closesAt: now + 7200000, roomId },
     }));
     const futurePoll = await success(esp(devices + "/session", null, token));
-    assert.equal(futurePoll.mode, "room_schedule");
-    assert.equal(futurePoll.session.id, future.sessionId);
-    assert.equal(futurePoll.session.state, "scheduled");
-    assert.equal(futurePoll.session.closes_at_ms, now + 7200000);
+    assert.equal(futurePoll.room.id, roomId);
+    assert.equal(futurePoll.session, undefined);
 
     const noClass = await submit({ event_id: crypto.randomUUID(), mssv: "S0001", scanned_at_ms: now });
     assert.equal(noClass.status, 409);
@@ -245,14 +255,14 @@ test("room-schedule scans without session_id, overlapping check-in windows, and 
 
     // Auto-closed session: scan at `now` fails with no_active_session, while delayed offline scan within [starts, closesAt) succeeds.
     const { roomId: closedRoomId } = await success(teacherA(admin, { action: "create", label: "D9-104" }));
-    const { token: closedToken } = await success(teacherA(admin, { action: "issue", roomId: closedRoomId, revision: 0 }));
+    const { token: closedToken } = await pairRoom(teacherA, esp, closedRoomId, 0);
     const pastClass = await success(teacherA(attendance, {
       action: "create",
       code: "ET4040",
       students: [{ mssv: "C0001", name: "Student C", group: "ET2" }],
       hours: { starts: now - 120000, late: now - 60000, closesAt: now - 10000, roomId: closedRoomId },
     }));
-    assert.equal((await success(esp(devices + "/session", null, closedToken))).session, null);
+    assert.equal((await success(esp(devices + "/session", null, closedToken))).session, undefined);
     assert.equal((await submit({ event_id: crypto.randomUUID(), mssv: "C0001", scanned_at_ms: now }, closedToken)).body.code, "no_active_session");
     const offlineOk = await success(submit({ event_id: crypto.randomUUID(), mssv: "C0001", scanned_at_ms: now - 30000 }, closedToken));
     assert.equal(offlineOk.session_id, pastClass.sessionId);
@@ -275,7 +285,7 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     await success(teacherB("/api/account", { action: "register", username: "batch.b", password }));
 
     const { roomId } = await success(teacherA(admin, { action: "create", label: "D9-205" }));
-    const { token } = await success(teacherA(admin, { action: "issue", roomId, revision: 0 }));
+    const { token } = await pairRoom(teacherA, esp, roomId, 0);
 
     const now = Date.now();
     const classA = await success(teacherA(attendance, {
@@ -295,10 +305,10 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     }));
 
     // Empty or oversized batches must be rejected with 400 invalid_batch.
-    const emptyBatch = await esp(devices + "/scans/batch", { scans: [] }, token);
+    const emptyBatch = await esp(devices + "/scans", { scans: [] }, token);
     assert.equal(emptyBatch.status, 400);
     assert.equal(emptyBatch.body.code, "invalid_batch");
-    const bigBatch = await esp(devices + "/scans/batch", { scans: Array.from({ length: 21 }, () => ({})) }, token);
+    const bigBatch = await esp(devices + "/scans", { scans: Array.from({ length: 21 }, () => ({})) }, token);
     assert.equal(bigBatch.status, 400);
     assert.equal(bigBatch.body.code, "invalid_batch");
 
@@ -306,19 +316,20 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     const ev1 = crypto.randomUUID();
     const ev2 = crypto.randomUUID();
     const ev3 = crypto.randomUUID();
-    const batch1 = await success(esp(devices + "/scans/batch", {
+    const batch1 = await success(esp(devices + "/scans", {
       scans: [
         { event_id: ev1, mssv: "S001", scanned_at_ms: now - 10000 },
         { event_id: ev2, mssv: "S003", scanned_at_ms: now - 5000 },
         { event_id: ev3, mssv: "99999", scanned_at_ms: now - 4000 },
         { event_id: "not-a-uuid", mssv: 123, scanned_at_ms: now },
         { event_id: ev1, mssv: "S001", scanned_at_ms: now - 10000 },
+        null,
       ],
-      pending_after: 2,
-      review_count: 1,
-    }, token));
+      pending_after: 0, // Obsolete predictions must not override measured headers.
+      review_count: 0,
+    }, token, { "X-Device-Queue": "2", "X-Device-Review": "1" }));
 
-    assert.equal(batch1.results.length, 5);
+    assert.equal(batch1.results.length, 6);
     assert.equal(batch1.results[0].http_status, 200);
     assert.equal(batch1.results[0].outcome, "recorded");
     assert.equal(batch1.results[0].course_code, "MI3010");
@@ -336,11 +347,21 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     assert.equal(batch1.results[3].code, "invalid_scan");
 
     assert.deepEqual(batch1.results[4], batch1.results[0]);
+    assert.equal(batch1.results[5].code, "invalid_scan");
+
+    const replay = await success(esp(devices + "/scans", { scans: [
+      { mssv: "s001", scanned_at_ms: now - 10000, event_id: ev1.toUpperCase() },
+      { event_id: ev1, mssv: "S002", scanned_at_ms: now - 10000 },
+      { event_id: ev2, mssv: "S003", scanned_at_ms: now - 5000 },
+    ] }, token));
+    assert.deepEqual(replay.results[0], batch1.results[0]);
+    assert.equal(replay.results[1].code, "event_conflict");
+    assert.deepEqual(replay.results[2], batch1.results[1]);
 
     // A full 20-item batch of rapid byte-identical duplicates stays within the body cap and yields identical results.
     const evDup = crypto.randomUUID();
     const dupScan = { event_id: evDup, mssv: "S001", scanned_at_ms: now - 3000 };
-    const dupBatch = await success(esp(devices + "/scans/batch", { scans: Array.from({ length: 20 }, () => dupScan) }, token));
+    const dupBatch = await success(esp(devices + "/scans", { scans: Array.from({ length: 20 }, () => dupScan) }, token));
     assert.equal(dupBatch.results.length, 20);
     assert.equal(dupBatch.results[0].outcome, "already_recorded");
     for (const r of dupBatch.results) assert.deepEqual(r, dupBatch.results[0]);
@@ -373,16 +394,15 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     assert.equal(sessClosed.closeCacheFlagged, true);
     assert.equal(sessClosed.cameraSync.flagged, true);
 
-    // Camera later flushes buffered pre-close scan S002 with pending_after=0, review_count=1.
-    const batch2 = await success(esp(devices + "/scans/batch", {
+    // A post-flush heartbeat reports the actual remaining review count.
+    const batch2 = await success(esp(devices + "/scans", {
       scans: [{ event_id: crypto.randomUUID(), mssv: "S002", scanned_at_ms: now - 3000 }],
-      pending_after: 0,
-      review_count: 1,
     }, token));
     assert.equal(batch2.results[0].http_status, 200);
     assert.equal(batch2.results[0].outcome, "recorded");
     assert.equal(batch2.results[0].session_id, classA.sessionId);
 
+    await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "1" }));
     const reviewSnap = await success(teacherA(attendance + "?session=" + classA.sessionId));
     assert.equal(reviewSnap.sessions.find(s => s.id === classA.sessionId).cameraSync.state, "review");
     assert.equal(reviewSnap.sessions.find(s => s.id === classA.sessionId).cameraSync.flagged, true);
@@ -396,6 +416,12 @@ test("batch flush, camera cache telemetry, session-close cache guard, and automa
     assert.equal(cleanSess.cameraSync.state, "clean");
     assert.equal(cleanSess.cameraSync.flagged, false);
     assert.equal(cleanSnap.members.find(m => m.mssv === "S002").status, "ontime");
+
+    // Headerless and partial reports must not renew an old clean snapshot.
+    db.prepare("UPDATE camera_rooms SET last_clean_at=123 WHERE id=?").bind(roomId).run();
+    await success(esp(devices + "/session", null, token));
+    await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0" }));
+    assert.equal(db.prepare("SELECT last_clean_at FROM camera_rooms WHERE id=?").bind(roomId).first().last_clean_at, 123);
 
     // Room rename & delete: non-creator instructor is denied (403), creator or admin succeeds.
     assert.equal((await teacherB(admin, { action: "rename", roomId, label: "D9-999" })).status, 403);
@@ -433,8 +459,8 @@ test("quick pairing codes: claim, single-use replay, expected_room_id guard, inv
     const { roomId: roomA } = await success(teacher(admin, { action: "create", label: "D9-301" }));
     const { roomId: roomB } = await success(teacher(admin, { action: "create", label: "D9-302" }));
 
-    // Issue initial permanent token for Room A; creating a quick-pairing code does not revoke it until claimed.
-    const { token: initialToken } = await success(teacher(admin, { action: "issue", roomId: roomA, revision: 0 }));
+    // Pair initial permanent token for Room A; creating a new quick-pairing code does not revoke it until claimed.
+    const { token: initialToken } = await pairRoom(teacher, esp, roomA, 0);
 
     // Invalid config validation.
     const badCfg = await teacher(admin, { action: "pair", roomId: roomA, revision: 1, config: { flash: 999 } });
@@ -476,7 +502,7 @@ test("quick pairing codes: claim, single-use replay, expected_room_id guard, inv
     assert.notEqual(claimed.token, initialToken);
     assert.equal(claimed.room.id, roomA);
     assert.equal(claimed.room.label, "D9-301");
-    assert.equal(claimed.mode, "room_schedule");
+    assert.equal(claimed.session, undefined);
     assert.deepEqual(claimed.config, { flash: 64, vflip: 1, hmirror: 0, cd: 2000, ntp: "time.google.com" });
 
     // Old token is now invalidated; new token works; replaying the pairing code fails with 401.
@@ -513,11 +539,11 @@ test("rejected scan issue logging, remote review clear timestamp, and room delet
     await success(teacher("/api/account", { action: "register", username: "issues.owner", password }));
 
     const { roomId } = await success(teacher(admin, { action: "create", label: "D9-401" }));
-    const { token } = await success(teacher(admin, { action: "issue", roomId, revision: 0 }));
+    const { token } = await pairRoom(teacher, esp, roomId, 0);
     const now = Date.now();
 
     // 1. Single scan rejected with no_active_session -> recorded in room issues.
-    const singleErr = await esp(devices + "/scans", {
+    const singleErr = await submitOne(esp, {
       event_id: crypto.randomUUID(),
       mssv: "20230001",
       scanned_at_ms: now,
@@ -532,13 +558,11 @@ test("rejected scan issue logging, remote review clear timestamp, and room delet
       students: [{ mssv: "20230002", name: "Valid Student", group: "IT1" }],
       hours: { starts: now - 60000, late: now + 600000, closesAt: now + 1200000, roomId },
     }));
-    const batchErr = await success(esp(devices + "/scans/batch", {
+    const batchErr = await success(esp(devices + "/scans", {
       scans: [
         { event_id: crypto.randomUUID(), mssv: "99999999", scanned_at_ms: now },
         { event_id: "bad-uuid", mssv: "20230003", scanned_at_ms: now },
       ],
-      pending_after: 0,
-      review_count: 1,
     }, token));
     assert.equal(batchErr.results[0].code, "student_not_enrolled");
     assert.equal(batchErr.results[1].code, "invalid_scan");
@@ -561,15 +585,13 @@ test("rejected scan issue logging, remote review clear timestamp, and room delet
     const sessAfterClear = await success(esp(devices + "/session", null, token, { "X-Device-Queue": "0", "X-Device-Review": "0" }));
     assert.equal(sessAfterClear.review_cleared_at_ms, cleared.clearedAt);
 
-    const batchAfterClear = await success(esp(devices + "/scans/batch", {
+    const batchAfterClear = await success(esp(devices + "/scans", {
       scans: [{ event_id: crypto.randomUUID(), mssv: "20230002", scanned_at_ms: now }],
-      pending_after: 0,
-      review_count: 0,
     }, token));
     assert.equal(batchAfterClear.review_cleared_at_ms, cleared.clearedAt);
 
     // 4. Deleting a room with logged issues succeeds cleanly.
-    await esp(devices + "/scans", { event_id: crypto.randomUUID(), mssv: "88888888", scanned_at_ms: now }, token);
+    await submitOne(esp, { event_id: crypto.randomUUID(), mssv: "88888888", scanned_at_ms: now }, token);
     await success(teacher(admin, { action: "delete", roomId }));
   } finally {
     db.close();
@@ -592,7 +614,8 @@ test("camera online/offline status across cameras, attendance snapshot, and admi
     assert.equal((await success(teacher("/api/admin"))).rooms.find(r => r.id === roomId).online, false);
 
     // 2. Paired room never seen -> online: false everywhere.
-    const { token } = await success(teacher(admin, { action: "issue", roomId, revision: 0 }));
+    const { token } = await pairRoom(teacher, esp, roomId, 0);
+    db.prepare("UPDATE camera_rooms SET last_seen_at=NULL, last_clean_at=NULL WHERE id=?").bind(roomId).run();
     assert.equal((await success(teacher(admin))).rooms.find(r => r.id === roomId).online, false);
     assert.equal((await success(teacher(attendance))).rooms.find(r => r.id === roomId).online, false);
     assert.equal((await success(teacher("/api/admin"))).rooms.find(r => r.id === roomId).online, false);
